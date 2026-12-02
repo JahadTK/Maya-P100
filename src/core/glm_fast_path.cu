@@ -2014,8 +2014,10 @@ bool Glm5Model::fast_setup(std::string& err) {
                 remaining_layers =
                     g.n_layers - g.dense_lead + (maya::platform::env_switch("MAYA_GLM_NO_MTP") ? 0 : g.nextn);
             }
-            // the last half takes everything left (one device: the NextN block, counted above, is not loaded)
-            budget = l1_ >= g.n_layers ? remaining
+            // the last half takes everything left (one device: the NextN block, counted above, is not loaded);
+            // tensor parallel (Maya-P100): every member holds every layer, so each takes 1/N of the whole budget
+            budget = tp_on() ? std::min<int64_t>(remaining, total / std::max(1, tp_.n))
+                   : l1_ >= g.n_layers ? remaining
                                        : std::min<int64_t>(remaining, (int64_t) ((double) remaining * (double) n_moe /
                                                                                  (double) std::max(1, remaining_layers)));
             // a later part: no more than is free now, less what is still to come and half the headroom (a parallel
@@ -4987,14 +4989,8 @@ bool Glm5Model::fast_warm(std::string& err) {
             jobs.push_back(Job{il, e, P.slot_ptr(j), true});
         }
         next[(size_t) il] = nv;
-        // tensor parallel (this version): every member holds all its slices in VRAM - no RAM tier, no disk reads
-        if (tp_on() && nv < g.n_expert) {
-            err = "glm tp: CUDA" + std::to_string(dev_) + " holds " + std::to_string(nv) + " of layer " +
-                  std::to_string(il) + "'s " + std::to_string(g.n_expert) +
-                  " expert slices in VRAM - tensor parallel needs every one there for now (a shorter --max-context, "
-                  "more GPUs, or the layer split)";
-            return false;
-        }
+        // tensor parallel (Maya-P100): the slices the pool does not hold go to the RAM tier below, and a decode miss
+        // fetches one over this member's own PCIe link (the CPU lane is off under TP)
     }
     // the RAM tier, round-robin over the layers so every layer gets its share of a class that cannot hold all
     std::vector<int> rfree(F->rc.size(), 0), rcur(F->rc.size(), 0);
@@ -5096,7 +5092,11 @@ bool Glm5Model::fast_warm(std::string& err) {
         }
         for (int k = 0; k < nb; ++k) {
             const Job& J = jobs[b + (size_t) k];
-            if (tp_on()) glmfast::tp_compact(F->stage[(size_t) k], F->L[(size_t) J.il], g.n_embd);
+            if (tp_on()) {
+                glmfast::tp_compact(F->stage[(size_t) k], F->L[(size_t) J.il], g.n_embd);
+                if (!J.vram)   // (Maya-P100) a RAM-tier slot gets the member's slice from the staging
+                    std::memcpy(J.dst, F->stage[(size_t) k], F->L[(size_t) J.il].blob);
+            }
             if (J.vram)
                 cudaMemcpyAsync(J.dst, F->stage[(size_t) k], F->L[(size_t) J.il].blob, cudaMemcpyHostToDevice, F->copy);
             done_bytes += F->L[(size_t) J.il].blob;
@@ -7643,7 +7643,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         } else {
             if (!fast_dsa(il, p, err)) return false;
         }
-        if (tp_on()) tp_all_reduce(F->mixer, s);   // tensor parallel: the members' mixer parts, summed (glm_tp.cu)
+        if (tp_on()) { tp_all_reduce(F->mixer, s); if (F->prof_on) F->mark("tp_sync_mixer"); }   // tensor parallel: the members' mixer parts, summed (glm_tp.cu)
 
         if (deferred) {   // the previous layer's CPU experts, into the streams before they are read again
             gf::moe_cpu_wait_streams(F->md, g.n_embd, F->defer_post, Rc, g.hc, s);
@@ -7691,7 +7691,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                     deferred = true;
                 }
             }
-            if (tp_on()) tp_all_reduce(F->ffn, s);   // tensor parallel: the members' FFN parts, summed (glm_tp.cu)
+            if (tp_on()) { tp_all_reduce(F->ffn, s); if (F->prof_on) F->mark("tp_sync_ffn"); }   // tensor parallel: the members' FFN parts, summed (glm_tp.cu)
             if (dumps) fast_dump(s, "ffn_out-" + std::to_string(il), F->ffn, g.n_embd);
             return true;
         };

@@ -349,6 +349,46 @@ bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bytes[(size_t) a] > bytes[(size_t) b]; });
         std::vector<int64_t> units((size_t) n, base);
         for (int k = n - (int) extra; k < n; ++k) units[(size_t) order[(size_t) k]] += 1;
+        // (Maya-P100) MAYA_GLM_TP_WEIGHTS=w0,w1,...: each member's share of the width in proportion to its weight (a
+        // card on a slower link takes less: its slices are smaller to fetch and more of them fit its VRAM), whole
+        // units by the largest remainder, at least one each
+        if (const char* wv = getenv("MAYA_GLM_TP_WEIGHTS"); wv != nullptr && wv[0]) {
+            std::vector<double> w;
+            for (const char* q = wv; *q;) {
+                char* e = nullptr;
+                const double x = std::strtod(q, &e);
+                if (e == q) break;
+                w.push_back(x > 0 ? x : 0.0);
+                q = *e == 0x2c ? e + 1 : e;
+                if (*e == 0) break;
+            }
+            double ws = 0;
+            for (double x : w) ws += x;
+            if ((int) w.size() == n && ws > 0 && B >= n) {
+                static std::vector<double> carry;   // (Maya-P100) each member's share still owed from earlier layers
+                if ((int) carry.size() != n) carry.assign((size_t) n, 0.0);
+                std::vector<std::pair<double, int>> rem;
+                int64_t left = B;
+                for (int m = 0; m < n; ++m) {
+                    const double q = (double) B * w[(size_t) m] / ws + carry[(size_t) m];
+                    units[(size_t) m] = std::max<int64_t>(1, (int64_t) q);
+                    left -= units[(size_t) m];
+                    rem.push_back({q - (double) (int64_t) q, m});
+                }
+                std::sort(rem.rbegin(), rem.rend());
+                for (size_t k = 0; left > 0; k = (k + 1) % rem.size(), --left) ++units[(size_t) rem[k].second];
+                for (int m = n - 1; left < 0; m = (m + n - 1) % n)   // the floor of 1 overshot: take from the widest
+                    if (units[(size_t) m] > 1) ++left, --units[(size_t) m];
+                for (int m = 0; m < n; ++m)   // what this layer gave less (or more) than the weight asked, carried on
+                    carry[(size_t) m] += (double) B * w[(size_t) m] / ws - (double) units[(size_t) m];
+                if (il == g.dense_lead) {
+                    std::string u;
+                    for (int m = 0; m < n; ++m) u += (m ? "/" : "") + std::to_string(units[(size_t) m]);
+                    std::fprintf(stderr, "glm tp: MAYA_GLM_TP_WEIGHTS %s: %lld units of %lld a layer split %s\n", wv,
+                                 (long long) B, (long long) uf, u.c_str());
+                }
+            }
+        }
         int64_t at = 0;
         for (int m = 0; m < n; ++m) {
             out[(size_t) m].f0[(size_t) il] = (int) (at * uf);
@@ -537,6 +577,12 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
             return false;
         }
     }
+    for (Glm5Model* m : M)   // (Maya-P100) MAYA_GLM_PROF under TP: each member's marks of this token, summed
+        if (m->fast_->prof_on) {
+            cudaSetDevice(m->dev_);
+            cudaStreamSynchronize(m->fast_->cs);
+            m->fast_->collect();
+        }
     cudaSetDevice(dev_);
     if (gf::launch_errors() > 0) {
         err = "glm fast: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
