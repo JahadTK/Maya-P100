@@ -15,7 +15,32 @@
 #pragma once
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+// MAYA_DP4A_PATCHED (maya_dp4a_patch.py): -DMAYA_DP4A_XMAD takes Scream-P100's PRMT + mad.wide.s16 form (signed)
+#if defined(MAYA_DP4A_XMAD)
+__device__ __forceinline__ int maya_dp4a_sm60(const int a, const int b, int c) {
+    int a01, a23, b01, b23;
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(a01) : "r"(a));   // byte 0, its sign, byte 1, its sign
+    asm("prmt.b32 %0, %1, 0, 0xB3A2;" : "=r"(a23) : "r"(a));   // bytes 2 and 3 the same way
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(b01) : "r"(b));
+    asm("prmt.b32 %0, %1, 0, 0xB3A2;" : "=r"(b23) : "r"(b));
+    asm("{ .reg .s16 al,ah,bl,bh;\n\t"
+        "mov.b32 {al,ah}, %1;\n\t"
+        "mov.b32 {bl,bh}, %2;\n\t"
+        "mad.wide.s16 %0, al, bl, %0;\n\t"
+        "mad.wide.s16 %0, ah, bh, %0;\n\t}"
+        : "+&r"(c) : "r"(a01), "r"(b01));
+    asm("{ .reg .s16 al,ah,bl,bh;\n\t"
+        "mov.b32 {al,ah}, %1;\n\t"
+        "mov.b32 {bl,bh}, %2;\n\t"
+        "mad.wide.s16 %0, al, bl, %0;\n\t"
+        "mad.wide.s16 %0, ah, bh, %0;\n\t}"
+        : "+&r"(c) : "r"(a23), "r"(b23));
+    return c;
+}
+__device__ __forceinline__ int maya_dp4a_sm60_vmad(const int a, const int b, const int c) {
+#else
 __device__ __forceinline__ int maya_dp4a_sm60(const int a, const int b, const int c) {
+#endif
     int r = c;
     asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
         "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
