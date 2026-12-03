@@ -3663,7 +3663,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // for the one-GPU MTP decode - glm_mtp.cu: by default on the Strix / Gorgon Halo APUs)
     // (glm-dsa too since L1-4: its NextN cache rows and the verify window run glm-dsa's own caches)
     const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa);
-    if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && !tp_on() &&
+    if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) &&   // (Maya-P100: every TP member, its slice)
         !maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
         (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) {   // any split: the speculative decode, 2+ parts
         if (!load_mtp(gfs, err)) return false;
@@ -4029,14 +4029,47 @@ bool maya::core::Glm5Model::load_mtp(const std::vector<std::unique_ptr<maya::Ggu
         ws_map_[n] = maya::core::WSlot{nullptr, maya::kernels::exl3::kTypeEXL3, &slot, m.k, m.n};
         return true;
     };
+    // (Maya-P100 TP step 2h) tensor parallel: this member's share of a block tensor tp_cut names (load_pack's tp_shape /
+    // tp_copy): src holds the whole tensor, rows of ne0 elements in blocks of bw elements of bb bytes
+    const auto mtp_cut = [&](const std::string& name, const maya::TensorInfo* t, const uint8_t* src, int64_t bw,
+                             size_t bb, std::vector<uint8_t>& share, maya::TensorInfo& out) -> bool {
+        const TpCut c = tp_cut(name);
+        out = *t;
+        if (getenv("MAYA_GLM_TP_CUTLOG")) std::fprintf(stderr, "glm cutlog: CUDA%d %s mode %d [%lld, %lld) shape %lld x %lld\n", dev_, name.c_str(), c.mode, (long long) c.a0, (long long) c.a1, (long long) t->shape[0], (long long) (t->shape.size() > 1 ? t->shape.back() : 1));   // (Maya-P100 debug: cut log)
+        if (c.mode != 1 && c.mode != 2) return false;
+        const uint64_t rows = t->shape.size() >= 2 ? t->shape.back() : 1, ne0 = t->elements() / rows;
+        out.shape = {c.mode == 2 ? (uint64_t) (c.a1 - c.a0) : ne0, c.mode == 1 ? (uint64_t) (c.a1 - c.a0) : rows};
+        const size_t row_b = (size_t) (ne0 / (uint64_t) bw) * bb;
+        if (c.mode == 1) {
+            share.assign(src + (size_t) c.a0 * row_b, src + (size_t) c.a1 * row_b);
+        } else {
+            const size_t o = (size_t) (c.a0 / bw) * bb, nn = (size_t) ((c.a1 - c.a0) / bw) * bb;
+            share.resize((size_t) rows * nn);
+            for (uint64_t r = 0; r < rows; ++r) std::memcpy(share.data() + r * nn, src + r * row_b + o, nn);
+        }
+        return true;
+    };
+    const auto host_cut = [&](const std::string& name, const maya::TensorInfo* t) {   // (floats in host)
+        maya::TensorInfo tc;
+        std::vector<uint8_t> sh;
+        if (!mtp_cut(name, t, (const uint8_t*) host.data(), 1, 4, sh, tc)) return;
+        host.resize(sh.size() / 4);
+        std::memcpy(host.data(), sh.data(), sh.size());
+    };
     for (const auto& n : raw_names) {
         if (exl3_) {
             if (!up_x3(P + n)) return false;
             continue;
         }
-        const maya::TensorInfo* t = find(P + n, si);
+        const maya::TensorInfo* t0 = find(P + n, si);
+        maya::TensorInfo tcq;   // (Maya-P100 TP step 2h) this member's share (the whole tensor otherwise)
+        std::vector<uint8_t> share;
+        const bool cut = mtp_cut(P + n, t0, src_of(t0, si), ggml_blck_size((ggml_type) t0->type),
+                                 ggml_type_size((ggml_type) t0->type), share, tcq);
+        const maya::TensorInfo* t = &tcq;
         const size_t nb = maya::kernels::native_mmvq_weight_bytes(t->type, (int) t->shape[0], (int) t->shape[1]);
-        if (cudaMemcpy(base + at, src_of(t, si), nb, cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: upload"; return false; }
+        if (cut && share.size() < nb) share.resize(nb, 0);
+        if (cudaMemcpy(base + at, cut ? share.data() : src_of(t0, si), nb, cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: upload"; return false; }
         ws_map_[P + n] = maya::core::WSlot{nullptr, (int) t->type, (const void*) (base + at), (int64_t) t->shape[0],
                                              (int64_t) t->shape[1]};
         at += (nb + 255u) & ~(uint64_t) 255u;
@@ -4049,6 +4082,7 @@ bool maya::core::Glm5Model::load_mtp(const std::vector<std::unique_ptr<maya::Ggu
         }
         const maya::TensorInfo* t = find(P + n, si);
         if (!to_host(t, si)) return false;
+        host_cut(P + n, t);   // (Maya-P100 TP step 2h)
         b16.resize(host.size());
         for (size_t i = 0; i < host.size(); ++i) {   // round to nearest even
             uint32_t u;
@@ -4065,6 +4099,7 @@ bool maya::core::Glm5Model::load_mtp(const std::vector<std::unique_ptr<maya::Ggu
         if (t == nullptr)
             if (const char* fb = glm_mtp_fallback(g_.arch, n)) t = find(fb, si);   // glm-dsa B1.8: shared_head_norm
         if (!to_host(t, si)) return false;
+        host_cut(P + n, t);   // (Maya-P100 TP step 2h)
         if (cudaMemcpy(base + at, host.data(), host.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: upload"; return false; }
         w_[P + n] = (const float*) (base + at);
         ws_map_[P + n] = maya::core::WSlot{(const float*) (base + at), 0, nullptr, 0, 0};

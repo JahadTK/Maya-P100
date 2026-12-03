@@ -68,12 +68,30 @@ __global__ void tp_pull_kernel(const unsigned* fin, unsigned v, float* __restric
     const volatile float* s = src;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = s[i];
 }
+// (Maya-P100 TP step 6a) the prompt path's sum of the members' rows, in member order (the same on every member)
+struct TpPfSrc {
+    const float* p[8];
+};
+__global__ void tp_pf_sum_kernel(TpPfSrc src, int n, float* __restrict__ out, size_t n4) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
+        float4 a = ((const float4*) src.p[0])[i];
+        for (int k = 1; k < n; ++k) {
+            const float4 b = ((const float4*) src.p[k])[i];
+            a.x += b.x;
+            a.y += b.y;
+            a.z += b.z;
+            a.w += b.w;
+        }
+        ((float4*) out)[i] = a;
+    }
+}
+constexpr const char* kPfPeerFailed = "another member failed";
 }  // namespace
 
 // The host side of a group: the mapped slots and flags, the members' enqueue threads, the counters.
 struct GlmTpGroup {
     int n = 0;
-    size_t E = 0, stride = 0;
+    size_t E = 0, stride = 0, pstride = 0;   // pstride: a member's slot (kWinMax rows of E)
     float* part = nullptr;      // n x stride (mapped, pinned)
     float* sum = nullptr;       // stride
     unsigned* flags = nullptr;  // n x kLine
@@ -92,22 +110,55 @@ struct GlmTpGroup {
     // MAYA_GLM_TP_PROF: per token, the driver's wait for the members' parts and its sums
     bool prof = false;
     double t_tok = 0, t_wait = 0, t_sum = 0, t_last = 0;
+    // (Maya-P100 TP step 9a) per member: its imbalance wait (last arrival - its own), times it came last; the spread
+    double t_imb[2][8] = {}, t_spread[2] = {};   // (Maya-P100 TP step 9b: [parity of the sync])
+    uint64_t n_lastm[2][8] = {};
     uint64_t n_tok = 0, n_ar = 0;
+    // (Maya-P100 TP step 6a) the prompt path's all-reduce over the peers.  Per member: its receive blocks (two a
+    // source, by parity), one stream and copy events a source ON THE SOURCE (its copy engine pushes), its events
+    struct PfPeer {
+        float* recv = nullptr;
+        cudaStream_t cp[8] = {};
+        cudaEvent_t ev_cp[8] = {}, ev_pulled[8] = {};
+        cudaEvent_t ev_ready = nullptr, ev_fence = nullptr, ev_sum[2] = {};
+    };
+    static constexpr int kPfRows = 256;
+    std::vector<PfPeer> pf;
+    std::vector<int> pf_dev;
+    float* pf_buf[8] = {};
+    bool pf_ok = false;
+    std::atomic<unsigned> bar_n{0}, bar_gen{0};
+    // every member's thread here before any goes on (false: a member failed meanwhile)
+    bool barrier() {
+        const unsigned g0 = bar_gen.load(std::memory_order_acquire);
+        if (bar_n.fetch_add(1, std::memory_order_acq_rel) + 1 == (unsigned) n) {
+            bar_n.store(0, std::memory_order_relaxed);
+            bar_gen.fetch_add(1, std::memory_order_release);
+            return true;
+        }
+        for (long spin = 0; bar_gen.load(std::memory_order_acquire) == g0; ++spin) {
+            if (fails.load() > 0) return false;
+            if (spin < 4096) cpu_relax();
+            else std::this_thread::yield();
+        }
+        return true;
+    }
 
     bool init(int n_members, size_t n_embd, std::string& err) {
         n = n_members;
         E = n_embd;
         stride = (E + 63) & ~(size_t) 63;
         const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
-        if (cudaHostAlloc((void**) &part, sizeof(float) * stride * (size_t) n, fl) != cudaSuccess ||
-            cudaHostAlloc((void**) &sum, sizeof(float) * stride, fl) != cudaSuccess ||
+        pstride = stride * (size_t) Glm5Model::kWinMax;   // (Maya-P100) a window's rows a member
+        if (cudaHostAlloc((void**) &part, sizeof(float) * pstride * (size_t) n, fl) != cudaSuccess ||
+            cudaHostAlloc((void**) &sum, sizeof(float) * pstride, fl) != cudaSuccess ||
             cudaHostAlloc((void**) &flags, sizeof(unsigned) * kLine * (size_t) n, fl) != cudaSuccess ||
             cudaHostAlloc((void**) &fin, sizeof(unsigned) * kLine, fl) != cudaSuccess) {
             err = "glm tp: the host all-reduce buffers did not allocate";
             return false;
         }
-        std::memset(part, 0, sizeof(float) * stride * (size_t) n);
-        std::memset(sum, 0, sizeof(float) * stride);
+        std::memset(part, 0, sizeof(float) * pstride * (size_t) n);
+        std::memset(sum, 0, sizeof(float) * pstride);
         std::memset(flags, 0, sizeof(unsigned) * kLine * (size_t) n);
         std::memset(fin, 0, sizeof(unsigned) * kLine);
         prof = getenv("MAYA_GLM_TP_PROF") != nullptr;
@@ -142,9 +193,38 @@ struct GlmTpGroup {
     // the driver's side of one all-reduce: every member's part (in member order), their sum, fin = v.  false: a member
     // failed or nothing came for a minute - every member's wait is let go (its later kernels then run on garbage, the
     // group is broken and refuses further tokens)
-    bool reduce(unsigned v) {
+    bool reduce(unsigned v, int rows = 1) {
         const double t0 = prof ? now_s() : 0.0;
         const double give_up = now_s() + 60.0;
+        if (prof) {   // (Maya-P100 TP step 9a) every flag at once, each arrival's time noted
+            double ta[8] = {};
+            int left = n;
+            unsigned seen = 0;
+            for (long spin = 0; left > 0; ++spin) {
+                for (int j = 0; j < n; ++j)
+                    if (!((seen >> j) & 1u) && (int) (*(const volatile unsigned*) (flags + (size_t) j * kLine) - v) >= 0) {
+                        seen |= 1u << j;
+                        ta[j] = now_s();
+                        --left;
+                    }
+                if (left == 0) break;
+                cpu_relax();
+                if ((spin & 0xfff) == 0xfff && (fails.load() > 0 || now_s() > give_up)) {
+                    *(volatile unsigned*) fin = v + 0x40000000u;
+                    broken = true;
+                    return false;
+                }
+            }
+            double lo = ta[0], hi = ta[0];
+            int last = 0;
+            for (int j = 1; j < n; ++j) {
+                lo = std::min(lo, ta[j]);
+                if (ta[j] > hi) hi = ta[j], last = j;
+            }
+            for (int j = 0; j < n; ++j) t_imb[v & 1u][j] += hi - ta[j];
+            t_spread[v & 1u] += hi - lo;
+            ++n_lastm[v & 1u][last];
+        } else
         for (int j = 0; j < n; ++j) {
             const volatile unsigned* f = flags + (size_t) j * kLine;
             for (long spin = 0; (int) (*f - v) < 0; ++spin) {
@@ -158,9 +238,10 @@ struct GlmTpGroup {
         }
         std::atomic_thread_fence(std::memory_order_acquire);
         const double t1 = prof ? now_s() : 0.0;
-        for (size_t i = 0; i < E; ++i) {
+        const size_t cnt = E * (size_t) rows;   // (Maya-P100) a window's rows: E floats each, back to back
+        for (size_t i = 0; i < cnt; ++i) {
             float s = part[i];
-            for (int j = 1; j < n; ++j) s += part[(size_t) j * stride + i];
+            for (int j = 1; j < n; ++j) s += part[(size_t) j * pstride + i];
             sum[i] = s;
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -192,13 +273,14 @@ struct GlmTpGroup {
 Glm5Model::TpCut Glm5Model::tp_cut(const std::string& n) const {
     TpCut c;
     if (!tp_on()) return c;
-    if (n == "output.weight" || n == "output_norm.weight") {
+    if (n == "output.weight") {   // (Maya-P100: output_norm.weight on every member - head_x feeds the NextN block)
         if (!tp_.head) c.mode = 3;
         return c;
     }
+    if (n == "output_norm.weight") return c;
     if (n.rfind("blk.", 0) != 0) return c;
     const int il = std::atoi(n.c_str() + 4);
-    if (il < 0 || il >= g_.n_layers || il >= (int) tp_.f0.size()) return c;
+    if (il < 0 || il >= (int) tp_.f0.size()) return c;   // (Maya-P100: the plan covers the NextN layers too)
     const std::string s = n.substr(n.find('.', 4) + 1);
     const int64_t h0 = tp_.h0, h1 = tp_.h1, f0 = tp_.f0[(size_t) il], f1 = tp_.f1[(size_t) il];
     const auto rows = [&](int64_t a, int64_t b) { c.mode = 1, c.a0 = a, c.a1 = b; };
@@ -207,7 +289,7 @@ Glm5Model::TpCut Glm5Model::tp_cut(const std::string& n) const {
         rows(f0, f1);
     else if (s == "ffn_down.weight" || s == "ffn_down_shexp.weight")
         cols(f0, f1);
-    else if (g_.is_recr(il)) {   // KDA: heads of kda_head_dim channels
+    else if (il < g_.n_layers && g_.is_recr(il)) {   // KDA: heads of kda_head_dim channels (Maya-P100 TP step 2j: NextN layers are MLA)
         const int64_t D = g_.kda_head_dim;
         if (s == "attn_q.weight" || s == "attn_k.weight" || s == "attn_v.weight" || s == "ssm_f_b.weight" ||
             s == "ssm_g_b.weight" || s.rfind("ssm_conv1d_", 0) == 0)
@@ -239,6 +321,17 @@ void glmfast::tp_compact(uint8_t* b, const Glm5Model::FastState::Layer& Ly, int 
     const size_t o = Ly.f0 > 0 ? gf::row_bytes(Ly.d_type, Ly.f0) : 0;
     for (int r = 0; r < n_embd; ++r)
         std::memmove(b + Ly.down_off + (size_t) r * Ly.d_row, b + 2 * Ly.src_gu + (size_t) r * Ly.src_d_row + o, Ly.d_row);
+}
+
+void glmfast::tp_compact_to(uint8_t* dst, const uint8_t* src, const Glm5Model::FastState::Layer& Ly, int n_embd) {
+    // (Maya-P100 TP step 5a)
+    if (Ly.ff <= 0) return;
+    const size_t gu_row = Ly.gu_bytes / (size_t) Ly.ff;
+    std::memcpy(dst, src + (size_t) Ly.f0 * gu_row, Ly.gu_bytes);
+    std::memcpy(dst + Ly.gu_bytes, src + Ly.src_gu + (size_t) Ly.f0 * gu_row, Ly.gu_bytes);
+    const size_t o = Ly.f0 > 0 ? gf::row_bytes(Ly.d_type, Ly.f0) : 0;
+    for (int r = 0; r < n_embd; ++r)
+        std::memcpy(dst + Ly.down_off + (size_t) r * Ly.d_row, src + 2 * Ly.src_gu + (size_t) r * Ly.src_d_row + o, Ly.d_row);
 }
 
 // ---------------------------------------------------------------- the plan
@@ -274,7 +367,8 @@ bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>
         return it == qtype.end() ? 1 : (int64_t) ggml_blck_size((ggml_type) it->second);
     };
     // the experts' types per layer (native_experts.txt)
-    std::vector<int> gu_t((size_t) g.n_layers, -1), d_t((size_t) g.n_layers, -1);
+    const int NLx = g.n_layers + std::max(0, g.nextn);   // (Maya-P100) the trunk and the NextN layers
+    std::vector<int> gu_t((size_t) NLx, -1), d_t((size_t) NLx, -1);
     {
         std::ifstream ne(pack_dir + "/native_experts.txt");
         std::string line;
@@ -283,13 +377,23 @@ bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>
             std::istringstream ss(line);
             int il = -1, gu = -1, dt = -1;
             ss >> il >> gu >> dt;
-            if (il >= 0 && il < g.n_layers) gu_t[(size_t) il] = gu, d_t[(size_t) il] = dt;
+            if (il >= 0 && il < NLx) gu_t[(size_t) il] = gu, d_t[(size_t) il] = dt;
         }
     }
+    // (Maya-P100 TP step 2i) a NextN layer native_experts.txt leaves out (load_mtp reads its experts from the GGUF):
+    // its types from the model's tensors
+    for (int il = g.n_layers; il < NLx; ++il) {
+        if (d_t[(size_t) il] >= 0) continue;
+        const std::string P = "blk." + std::to_string(il) + ".";
+        const auto gi = qtype.find(P + "ffn_gate_exps.weight"), di = qtype.find(P + "ffn_down_exps.weight");
+        if (gi != qtype.end() && di != qtype.end()) gu_t[(size_t) il] = gi->second, d_t[(size_t) il] = di->second;
+    }
+    // (Maya-P100) the NextN layers join the plan where the pack has their experts (MAYA_GLM_NO_MTP packs: not)
+    const int NL = NLx > g.n_layers && d_t[(size_t) g.n_layers] >= 0 ? NLx : g.n_layers;
     // heads
     int64_t uh = 1;
-    for (int il = 0; il < g.n_layers; ++il) {
-        const int64_t hcols = g.is_recr(il) ? g.kda_head_dim : g.v_head;
+    for (int il = 0; il < NL; ++il) {
+        const int64_t hcols = il < g.n_layers && g.is_recr(il) ? g.kda_head_dim : g.v_head;   // (Maya-P100 TP step 2j)
         const int64_t bw = bw_of("blk." + std::to_string(il) + ".attn_output.weight");
         uh = std::lcm(uh, bw / std::gcd(bw, hcols));
     }
@@ -308,8 +412,8 @@ bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>
             out[(size_t) m].h0 = (int) (at * uh);
             out[(size_t) m].h1 = (int) ((at + u) * uh);
             out[(size_t) m].head = m == 0;
-            out[(size_t) m].f0.assign((size_t) g.n_layers, 0);
-            out[(size_t) m].f1.assign((size_t) g.n_layers, 0);
+            out[(size_t) m].f0.assign((size_t) NL, 0);
+            out[(size_t) m].f1.assign((size_t) NL, 0);
             at += u;
         }
     }
@@ -320,7 +424,7 @@ bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>
         bytes[0] += it == qtype.end() ? 2.0 * g.n_vocab * g.n_embd
                                       : (double) ggml_row_size((ggml_type) it->second, g.n_embd) * g.n_vocab;
     }
-    for (int il = 0; il < g.n_layers; ++il) {
+    for (int il = 0; il < NL; ++il) {
         const bool moe = il >= g.dense_lead;
         const std::string P = "blk." + std::to_string(il) + ".";
         const int64_t width = moe ? g.n_ff_exp : g.n_ff_dense;
@@ -466,6 +570,7 @@ bool Glm5Model::load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const
             return false;
         }
     }
+    if (!tp_warm_all(err)) return false;   // (Maya-P100 TP step 5a)
     std::fprintf(stderr, "glm tp: %d members loaded in %.0f s (CUDA%d", n, now_s() - t0, devs[0]);
     for (int m = 1; m < n; ++m) std::fprintf(stderr, ", CUDA%d", devs[(size_t) m]);
     std::fprintf(stderr, ") - host all-reduce, the token path for prompts, no drafting yet\n");
@@ -483,13 +588,15 @@ void Glm5Model::tp_destroy() {
 }
 
 // ---------------------------------------------------------------- a token
-void Glm5Model::tp_all_reduce(float* buf, cudaStream_t s) {
+void Glm5Model::tp_all_reduce(float* buf, cudaStream_t s) { tp_all_reduce_rows(buf, 1, s); }
+
+void Glm5Model::tp_all_reduce_rows(float* buf, int rows, cudaStream_t s) {
     GlmTpGroup* G = tpg_;
     const unsigned v = ++tp_seq_;
-    const int E = (int) G->E;
-    tp_publish_kernel<<<1, 256, 0, s>>>((const float4*) buf, (float4*) (G->part + (size_t) tp_.rank * G->stride), E / 4,
-                                        G->flags + (size_t) tp_.rank * kLine, v);
-    tp_pull_kernel<<<4, 256, 0, s>>>(G->fin, v, buf, G->sum, E);
+    const int n = (int) G->E * rows;
+    tp_publish_kernel<<<1, 1024, 0, s>>>((const float4*) buf, (float4*) (G->part + (size_t) tp_.rank * G->pstride), n / 4,
+                                         G->flags + (size_t) tp_.rank * kLine, v);
+    tp_pull_kernel<<<rows > 1 ? 16 : 4, 256, 0, s>>>(G->fin, v, buf, G->sum, n);
 }
 
 bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
@@ -521,6 +628,22 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
         std::memcpy(M[(size_t) m]->fast_->emb_h, fast_->emb_h, (size_t) g.n_embd * sizeof(float));
         M[(size_t) m]->pos_ = p;
     }
+    if (mtp_dec_) {   // (Maya-P100) the NextN cache's entry p - 1 (h_{p-1}, this token) on every member, as the token path keeps it
+        // (Maya-P100 TP step 2e) the head decides (its mtp_dec_ / mtp_hx_pos_); every member writes the entry from its
+        // own head_x - mtp_fill_prev alone returned at once on the peers (no mtp_dec_ there)
+        const bool fill = p >= 1 && mtp_hx_pos_ == p - 1;
+        for (Glm5Model* m : M)
+            if (m->mtp_il_ >= 0) {
+                cudaSetDevice(m->dev_);
+                if (m == this) {
+                    if (!m->mtp_fill_prev(token, p, err)) return false;
+                } else if (fill && m->fast_->mtpc.cap >= 1) {
+                    if (!m->mtp_cache_rows(p - 1, 1, m->fast_->head_x, &token, err)) return false;
+                }
+            }
+        cudaSetDevice(dev_);
+        mtp_hx_pos_ = -1;
+    }
     const double t0 = G->prof ? now_s() : 0.0;
     std::vector<std::string> errs((size_t) n);
     G->fails.store(0);
@@ -531,6 +654,13 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
         cudaMemcpyAsync(F->emb, F->emb_h, (size_t) g.n_embd * sizeof(float), cudaMemcpyHostToDevice, F->cs);
         glmres::res_embed(m->g_, F->emb, m->state_, F->cs);
         bool ok = m->fast_layers(p, false, errs[(size_t) i]);
+        // (Maya-P100 TP step 2d) the NextN carrier of p on every member, after its head_x (res_head below), on its stream
+        struct CarryNote {
+            Glm5Model* m; FastState* F; int64_t p; const bool* ok;
+            ~CarryNote() { if (*ok && m->mtp_il_ >= 0) m->mtp_carry_note(p, F->head_x, F->cs); }
+        } carry_note{m, F, p, &ok};
+        if (ok && !m->tp_.head && m->mtp_il_ >= 0)   // (Maya-P100) head_x on every member: the NextN block's input
+            glmres::res_head(m->g_, m->state_, m->w_.at("output_norm.weight"), F->head_x, F->head_xq, F->cs);
         if (ok && m->tp_.head) {
             glmres::res_head(m->g_, m->state_, m->w_.at("output_norm.weight"), F->head_x, F->head_xq, F->cs);
             const WSlot& ow = m->ws_map_.at("output.weight");
@@ -590,6 +720,7 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
     }
     for (int m = 1; m < n; ++m) M[(size_t) m]->pos_ = pos_;
     last_tok_ = FT->tok_h[0];
+    if (mtp_dec_) mtp_hx_pos_ = p;   // (Maya-P100) head_x: the trunk's hidden state of p (the MTP decode drafts from it)
     if (G->prof) {
         G->t_tok += now_s() - t0;
         if (++G->n_tok % 64 == 0) {
@@ -597,11 +728,421 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
                                  "(%d syncs a token)\n", (unsigned long long) G->n_tok, G->t_tok / 64 * 1e3,
                          G->t_wait / std::max<uint64_t>(1, G->n_ar) * 1e6, G->t_sum / std::max<uint64_t>(1, G->n_ar) * 1e6,
                          n_ar);
+            for (int par = 0; par < 2; ++par) {   // (Maya-P100 TP step 9a/9b) the members' arrivals, by kind
+                std::string imb, lastm;
+                char b[64];
+                for (int j = 0; j < G->n; ++j) {
+                    std::snprintf(b, sizeof b, " %.2f", G->t_imb[par][j] / 64 * 1e3);
+                    imb += b;
+                    std::snprintf(b, sizeof b, " %llu", (unsigned long long) G->n_lastm[par][j]);
+                    lastm += b;
+                    G->t_imb[par][j] = 0;
+                    G->n_lastm[par][j] = 0;
+                }
+                std::fprintf(stderr, "glm tp sync (parity %d): spread %.1f us a sync | imbalance wait ms a token by "
+                                     "member:%s | last to arrive (syncs):%s\n", par,
+                             G->t_spread[par] / std::max<uint64_t>(1, G->n_ar / 2) * 1e6, imb.c_str(), lastm.c_str());
+                G->t_spread[par] = 0;
+            }
             G->t_tok = G->t_wait = G->t_sum = 0;
             G->n_ar = 0;
         }
     }
     return true;
+}
+
+// ---------------------------------------------------------------- a draft step (Maya-P100)
+// fast_mtp under TP: every member's slice of the NextN block at once, its mixer and FFN parts summed on the host (two
+// all-reduces), the draft head on member 0. The draft token reaches the members as next_tok (no chained steps).
+bool Glm5Model::fast_mtp_tp(int64_t p, int32_t next_tok, std::string& err, int step, bool sub, bool read_back,
+                            const float* emb_staged, bool head) {
+    GlmTpGroup* G = tpg_;
+    if (G == nullptr || G->broken) {
+        err = "glm tp: the group failed earlier - restart the engine";
+        return false;
+    }
+    if (next_tok < 0) {
+        err = "glm tp: a chained draft step is not covered under tensor parallel";
+        return false;
+    }
+    std::vector<Glm5Model*> M{this};
+    for (auto& m : tp_peers_) M.push_back(m.get());
+    const int n = (int) M.size();
+    std::vector<std::string> errs((size_t) n);
+    G->fails.store(0);
+    G->start([&](int i) {
+        Glm5Model* m = M[(size_t) i];
+        cudaSetDevice(m->dev_);
+        m->tp_in_mtp_ = true;
+        const bool ok = m->fast_mtp(p, next_tok, errs[(size_t) i], step, sub, i == 0 && read_back,
+                                    i == 0 ? emb_staged : nullptr, i == 0 && head);
+        m->tp_in_mtp_ = false;
+        if (!ok) G->fails.fetch_add(1);
+    });
+    bool ok = true;
+    for (int k = 0; k < 2 && ok; ++k) ok = G->reduce(++G->seq);
+    G->wait();
+    for (int i = 0; i < n; ++i)
+        if (!errs[(size_t) i].empty()) {
+            err = "glm tp draft: member " + std::to_string(i) + ": " + errs[(size_t) i];
+            G->broken = true;
+            return false;
+        }
+    if (!ok) {
+        err = "glm tp draft: a member's part did not come within a minute";
+        return false;
+    }
+    cudaSetDevice(dev_);
+    return true;
+}
+
+// ---------------------------------------------------------------- a verify window (Maya-P100)
+// window() under TP: the setup of every member, the rows embedded once, every member's window pass at once with the
+// members' parts summed over the T rows (2 a layer, as the token path's), the head and picks on member 0 (the head).
+bool Glm5Model::window_tp(const int32_t* tokens, int T, int32_t* out, std::string& err,
+                          const maya::kernels::SamplerParams* sp) {
+    GlmTpGroup* G = tpg_;
+    if (G == nullptr || G->broken) {
+        err = "glm tp: the group failed earlier - restart the engine";
+        return false;
+    }
+    const Glm5Geometry& g = g_;
+    const int E = g.n_embd;
+    const size_t hcE = (size_t) g.hc * E;
+    const int64_t p0 = pos_;
+    if (p0 + T > max_ctx_) {
+        err = "glm window: past the context";
+        return false;
+    }
+    std::vector<Glm5Model*> M{this};
+    for (auto& m : tp_peers_) M.push_back(m.get());
+    const int n = (int) M.size();
+    // (Maya-P100 TP step 2f) MAYA_GLM_WIN_PROF: the host phases (setup | layers + reduces | head + picks | after)
+    static const bool hprof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
+    auto h0 = std::chrono::steady_clock::now();
+    const auto hlap = [&](double& acc) {
+        if (!hprof) return;
+        const auto t = std::chrono::steady_clock::now();
+        acc += std::chrono::duration<double, std::milli>(t - h0).count();
+        h0 = t;
+    };
+    for (Glm5Model* m : M) {
+        cudaSetDevice(m->dev_);
+        cudaStreamSynchronize(m->fast_->cs);
+        if (!m->win_alloc(kWinMax, err)) return false;
+        if (!m->fast_boundary(err)) return false;
+        if (T > 1 && !m->spec_kda_copy(false)) {
+            err = "glm window: the recurrent-state backup did not allocate (CUDA" + std::to_string(m->dev_) + ")";
+            return false;
+        }
+        auto& Wm = m->fast_->win;
+        Wm.p0 = p0;
+        Wm.T = T;
+        Wm.piped = false;
+        Wm.per_token = false;
+        Wm.stagger_now = false;
+        if (Wm.scr != nullptr) {
+            cudaMemsetAsync(Wm.scr, 0, 4 * sizeof(unsigned int), m->fast_->cs);
+            if (Wm.scr_h != nullptr) {
+                Wm.scr_h[8] = 0xF0u | (0x0Fu << 8);
+                Wm.scr_h[9] = 0x0Fu | (0xF0u << 8);
+                cudaMemcpyAsync(Wm.scr + 8, Wm.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice, m->fast_->cs);
+            }
+        }
+    }
+    // the embedded rows, host-dequantized once, into every member's pinned rows
+    {
+        auto& W = fast_->win;
+        const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) pack_emb_type_);
+        if (tt == nullptr || tt->to_float == nullptr || pack_emb_src_ == nullptr) {
+            err = "glm window: no embedding dequantizer";
+            return false;
+        }
+        for (int t = 0; t < T; ++t) {
+            float* row = W.emb_h + (size_t) t * E;
+            tt->to_float(pack_emb_src_ + (size_t) tokens[t] * ggml_row_size((ggml_type) pack_emb_type_, E), row, E);
+            if (const float* img = image_row(p0 + t)) std::memcpy(row, img, (size_t) E * sizeof(float));
+        }
+        for (int i = 1; i < n; ++i) std::memcpy(M[(size_t) i]->fast_->win.emb_h, W.emb_h, (size_t) T * E * sizeof(float));
+    }
+    FastState* FT = fast_;
+    auto& WT = FT->win;
+    for (int attempt = 0;; ++attempt) {
+        std::vector<std::string> errs((size_t) n);
+        G->fails.store(0);
+        G->start([&](int i) {
+            Glm5Model* m = M[(size_t) i];
+            FastState* F = m->fast_;
+            auto& W = F->win;
+            cudaSetDevice(m->dev_);
+            cudaMemcpyAsync(W.emb, W.emb_h, (size_t) T * E * sizeof(float), cudaMemcpyHostToDevice, F->cs);
+            for (int t = 0; t < T; ++t) gf::embed_streams(W.emb + (size_t) t * E, W.R[0] + (size_t) t * hcE, E, F->cs);
+            if (!m->fast_window_layers(p0, T, errs[(size_t) i])) {
+                G->fails.fetch_add(1);
+                return;
+            }
+            if (i > 0 && m->mtp_il_ >= 0)   // (the NextN cache rows of every member read their own head_x rows)
+                for (int t = 0; t < T; ++t)
+                    gf::head_prep(W.R[W.out] + (size_t) t * hcE, m->w_.at("output_norm.weight"), g.norm_eps, E,
+                                  W.head_x + (size_t) t * E, (uint8_t*) W.head_xq + (size_t) t * W.xq_s, F->cs);
+        });
+        hlap(fast_->win.h_setup);
+        bool ok = true;
+        const int n_ar = 2 * (l1_ - l0_);
+        for (int k = 0; k < n_ar && ok; ++k) ok = G->reduce(++G->seq, T);
+        G->wait();
+        hlap(fast_->win.h_enqueue);
+        for (int i = 0; i < n; ++i)
+            if (!errs[(size_t) i].empty()) {
+                err = "glm tp window: member " + std::to_string(i) + ": " + errs[(size_t) i];
+                G->broken = true;
+                return false;
+            }
+        if (!ok) {
+            err = "glm tp window: a member's part did not come within a minute";
+            return false;
+        }
+        // the head on member 0: every row's final hidden state, the output GEMV once for all, each pick
+        cudaSetDevice(dev_);
+        for (int t = 0; t < T; ++t)
+            gf::head_prep(WT.R[WT.out] + (size_t) t * hcE, w_.at("output_norm.weight"), g.norm_eps, E,
+                          WT.head_x + (size_t) t * E, (uint8_t*) WT.head_xq + (size_t) t * WT.xq_s, FT->cs);
+        const WSlot& ow = ws_map_.at("output.weight");
+        gf::MvJob o = {ow.q, WT.head_xq, WT.head_x, WT.logits, nullptr, 1.0f, ow.type, E, g.n_vocab};
+        if (ow.type == 0) o.w = ow.f32;
+        o.ncol = T;
+        o.xq_cstride = (int64_t) WT.xq_s;
+        o.xf_cstride = E;
+        o.y_cstride = g.n_vocab;
+        if (!gf::mv(&o, 1, FT->cs)) {
+            err = "glm window: output head (type " + std::to_string(ow.type) + ")";
+            return false;
+        }
+        if (sp != nullptr && (!sp->greedy || sp->penalty_last_n > 0)) {
+            pick_tokens(WT.logits, T, *sp, tokens, 0, WT.tok, FT->cs);
+        } else {
+            for (int t = 0; t < T; ++t) gf::argmax(WT.logits + (size_t) t * g.n_vocab, g.n_vocab, WT.tok + t, FT->cs);
+        }
+        cudaMemcpyAsync(WT.tok_h, WT.tok, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost, FT->cs);
+        bool clash = false;
+        for (Glm5Model* m : M) {
+            cudaSetDevice(m->dev_);
+            auto& Wm = m->fast_->win;
+            if (Wm.scr != nullptr && Wm.scr_h != nullptr)
+                cudaMemcpyAsync(Wm.scr_h, Wm.scr + 1, 3 * sizeof(unsigned int), cudaMemcpyDeviceToHost, m->fast_->cs);
+            cudaStreamSynchronize(m->fast_->cs);
+            if (Wm.scr_h != nullptr && ((Wm.scr_h[0] | Wm.scr_h[2]) & 0x80000000u) != 0u) clash = true;
+        }
+        if (clash && attempt == 0) {   // a window's tokens took more scratch slots than a layer has: token by token
+            for (Glm5Model* m : M) {
+                cudaSetDevice(m->dev_);
+                m->spec_kda_copy(true);
+                m->fast_->win.per_token = true;
+                if (m->fast_->win.scr != nullptr) cudaMemsetAsync(m->fast_->win.scr, 0, 4 * sizeof(unsigned int), m->fast_->cs);
+                m->fast_->win.ev_n = 0;
+            }
+            cudaSetDevice(dev_);
+            continue;
+        }
+        break;
+    }
+    cudaSetDevice(dev_);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("glm tp window: ") + cudaGetErrorString(e);
+        return false;
+    }
+    if (gf::launch_errors() > 0) {
+        err = "glm window: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
+        return false;
+    }
+    hlap(fast_->win.h_wait);
+    for (int t = 0; t < T; ++t) out[t] = WT.tok_h[t];
+    for (Glm5Model* m : M) {
+        m->pos_ = p0 + T;
+        auto& Wm = m->fast_->win;
+        if (hprof && Wm.ev_n > 0) {   // (Maya-P100 TP step 2f) the member's marks (its stream synced above)
+            for (size_t i = 1; i < Wm.ev_n; ++i) {
+                float a = 0.0f;
+                if (cudaEventElapsedTime(&a, Wm.ev[i - 1], Wm.ev[i]) == cudaSuccess) Wm.ev_ms[Wm.ev_name[i]] += a;
+            }
+            ++Wm.n_prof;
+        }
+        Wm.ev_n = 0;
+    }
+    hlap(fast_->win.h_after);
+    if (hprof) ++fast_->win.h_n;
+    last_tok_ = out[T - 1];
+    return true;
+}
+
+// ---------------------------------------------------------------- the prompt path (Maya-P100 TP step 6a)
+bool Glm5Model::tp_pf_setup(std::string& err) {
+    GlmTpGroup* G = tpg_;
+    if (G == nullptr) {
+        err = "no group";
+        return false;
+    }
+    if (G->pf_ok) return true;
+    std::vector<Glm5Model*> M{this};
+    for (auto& m : tp_peers_) M.push_back(m.get());
+    const int n = (int) M.size();
+    if (n > 8) {
+        err = "more than 8 members";
+        return false;
+    }
+    G->pf.assign((size_t) n, GlmTpGroup::PfPeer{});
+    G->pf_dev.assign((size_t) n, 0);
+    for (int i = 0; i < n; ++i) G->pf_dev[(size_t) i] = M[(size_t) i]->dev_;
+    for (int i = 0; i < n; ++i) {   // peer access both ways (the copies run without it, through the host, slower)
+        cudaSetDevice(G->pf_dev[(size_t) i]);
+        for (int k = 0; k < n; ++k) {
+            if (k == i) continue;
+            int ok = 0;
+            cudaDeviceCanAccessPeer(&ok, G->pf_dev[(size_t) i], G->pf_dev[(size_t) k]);
+            if (ok) {
+                const cudaError_t e = cudaDeviceEnablePeerAccess(G->pf_dev[(size_t) k], 0);
+                if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled)
+                    std::fprintf(stderr, "glm tp: peer access CUDA%d -> CUDA%d: %s\n", G->pf_dev[(size_t) i],
+                                 G->pf_dev[(size_t) k], cudaGetErrorString(e));
+            }
+            cudaGetLastError();
+        }
+    }
+    const size_t blk = (size_t) GlmTpGroup::kPfRows * G->E;
+    const unsigned fl = cudaEventDisableTiming;
+    for (int j = 0; j < n; ++j) {
+        auto& P = G->pf[(size_t) j];
+        cudaSetDevice(G->pf_dev[(size_t) j]);
+        if (cudaMalloc((void**) &P.recv, sizeof(float) * blk * 2 * (size_t) (n - 1)) != cudaSuccess ||
+            cudaEventCreateWithFlags(&P.ev_ready, fl) != cudaSuccess ||
+            cudaEventCreateWithFlags(&P.ev_fence, fl) != cudaSuccess ||
+            cudaEventCreateWithFlags(&P.ev_sum[0], fl) != cudaSuccess ||
+            cudaEventCreateWithFlags(&P.ev_sum[1], fl) != cudaSuccess) {
+            err = "the receive blocks did not allocate on CUDA" + std::to_string(G->pf_dev[(size_t) j]);
+            cudaGetLastError();
+            cudaSetDevice(dev_);
+            return false;
+        }
+        for (int k = 0, q = 0; k < n; ++k) {
+            if (k == j) continue;
+            cudaSetDevice(G->pf_dev[(size_t) k]);   // (on the source: its copy engine pushes)
+            if (cudaStreamCreateWithFlags(&P.cp[q], cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&P.ev_cp[q], fl) != cudaSuccess ||
+                cudaEventCreateWithFlags(&P.ev_pulled[q], fl) != cudaSuccess) {
+                err = "the copy streams did not start";
+                cudaGetLastError();
+                cudaSetDevice(dev_);
+                return false;
+            }
+            ++q;
+        }
+    }
+    cudaSetDevice(dev_);
+    G->pf_ok = true;
+    std::fprintf(stderr, "glm tp: the prompt path's peer all-reduce - %.0f MB of receive blocks a member, %d-row blocks\n",
+                 (double) (sizeof(float) * blk * 2 * (size_t) (n - 1)) / 1048576.0, GlmTpGroup::kPfRows);
+    return true;
+}
+
+// rows x E floats at buf: every member's, summed in member order into out (not buf: the other members read buf until
+// the second barrier, and the compute stream waits for their copies before anything after this overwrites it).
+// fence: a stream whose queued work must be done before out is written (null: none)
+bool Glm5Model::tp_pf_reduce(float* buf, float* out, int rows, cudaStream_t s, cudaStream_t fence, std::string& err) {
+    GlmTpGroup* G = tpg_;
+    const int n = G->n, r = tp_.rank;
+    auto& P = G->pf[(size_t) r];
+    const size_t E = G->E;
+    const int BR = GlmTpGroup::kPfRows;
+    const auto slot = [](int k, int j) { return k < j ? k : k - 1; };   // source k's place in member j's lists
+    if (fence != nullptr) {
+        cudaEventRecord(P.ev_fence, fence);
+        cudaStreamWaitEvent(s, P.ev_fence, 0);
+    }
+    cudaEventRecord(P.ev_ready, s);
+    G->pf_buf[r] = buf;
+    if (!G->barrier()) {
+        err = kPfPeerFailed;
+        return false;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (k == r) continue;
+        cudaSetDevice(G->pf_dev[(size_t) k]);
+        cudaStreamWaitEvent(P.cp[slot(k, r)], G->pf[(size_t) k].ev_ready, 0);
+    }
+    TpPfSrc src{};
+    for (int b = 0, r0 = 0; r0 < rows; ++b, r0 += BR) {
+        const int nr = std::min(BR, rows - r0), par = b & 1;
+        for (int k = 0; k < n; ++k) {
+            if (k == r) {
+                src.p[k] = buf + (size_t) r0 * E;
+                continue;
+            }
+            const int q = slot(k, r);
+            float* dst = P.recv + (size_t) (2 * q + par) * (size_t) BR * E;
+            cudaSetDevice(G->pf_dev[(size_t) k]);
+            cudaStreamWaitEvent(P.cp[q], P.ev_sum[par], 0);   // (the sum two blocks back has read this receive block)
+            cudaMemcpyPeerAsync(dst, dev_, G->pf_buf[k] + (size_t) r0 * E, G->pf_dev[(size_t) k],
+                                (size_t) nr * E * sizeof(float), P.cp[q]);
+            cudaEventRecord(P.ev_cp[q], P.cp[q]);
+            cudaSetDevice(dev_);
+            cudaStreamWaitEvent(s, P.ev_cp[q], 0);
+            src.p[k] = dst;
+        }
+        cudaSetDevice(dev_);
+        const size_t n4 = (size_t) nr * E / 4;
+        tp_pf_sum_kernel<<<(unsigned) std::min<size_t>(1024, (n4 + 255) / 256), 256, 0, s>>>(src, n, out + (size_t) r0 * E,
+                                                                                           n4);
+        cudaEventRecord(P.ev_sum[par], s);
+    }
+    for (int k = 0; k < n; ++k) {
+        if (k == r) continue;
+        const int q = slot(k, r);
+        cudaSetDevice(G->pf_dev[(size_t) k]);
+        cudaEventRecord(P.ev_pulled[q], P.cp[q]);
+    }
+    cudaSetDevice(dev_);
+    if (!G->barrier()) {
+        err = kPfPeerFailed;
+        return false;
+    }
+    for (int k = 0; k < n; ++k)   // (buf stays until every member has its copy)
+        if (k != r) cudaStreamWaitEvent(s, G->pf[(size_t) k].ev_pulled[slot(r, k)], 0);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("glm tp prompt all-reduce: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+// f(i, err) on member i's crew thread, all at once; false (the group broken): a member failed
+bool Glm5Model::tp_run_members(const std::function<bool(int, std::string&)>& f, std::string& err) {
+    GlmTpGroup* G = tpg_;
+    if (G == nullptr || G->broken) {
+        err = "glm tp: the group failed earlier - restart the engine";
+        return false;
+    }
+    const int n = G->n;
+    std::vector<std::string> errs((size_t) n);
+    G->fails.store(0);
+    G->bar_n.store(0);
+    G->start([&](int i) {
+        if (!f(i, errs[(size_t) i])) {
+            if (errs[(size_t) i].empty()) errs[(size_t) i] = "failed";
+            G->fails.fetch_add(1);
+        }
+    });
+    G->wait();
+    if (G->fails.load() == 0) return true;
+    G->broken = true;
+    for (int i = 0; i < n; ++i)
+        if (!errs[(size_t) i].empty() && errs[(size_t) i] != kPfPeerFailed) {
+            err = "glm tp prompt: member " + std::to_string(i) + ": " + errs[(size_t) i];
+            return false;
+        }
+    err = "glm tp prompt: a member failed";
+    return false;
 }
 
 }  // namespace maya::core

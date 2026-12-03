@@ -4215,6 +4215,8 @@ struct RouteArgs {
                                 // (0: all); the top-1 always runs, the kept weights are renormalised when the model's are
     int norm_mode;              // glm-dsa B5.1: kRouteNormClamp (Maya, llama.cpp) or kRouteNormHf (glm-dsa, + 1e-20)
     unsigned long long rand_seed = 0;   // glm-dsa B15.7: MAYA_GLM_RANDOM_ROUTING's seed (0: the router's own ids)
+    int n_scr = 8;              // (Maya-P100 TP step 2g) a verify window's scratch slots (<= 32)
+    int scr_share = 0;          // (Maya-P100 TP step 3b) a later token reuses an earlier one's scratch expert
 };
 
 // kExt: the glm-dsa additions to the route - the HF weight normalisation (norm_mode, B5.1) and the bench mode's random
@@ -4304,6 +4306,10 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         if (tid == 0)
             for (int i = 0; i < a.k; ++i)
                 if (s_pred[i] < 0 || s_pred[i] >= E) atomicMax(&bad, 2);
+        // (Maya-P100 TP step 7a) the prediction kept for the next layer's route to check
+        __syncthreads();
+        if (a.d.pst_pred != nullptr && tid < 8 && a.layer + 1 < a.d.pst_nl)
+            a.d.pst_pred[(size_t) (a.layer + 1) * 8 + tid] = tid < a.k ? s_pred[tid] : -1;
     }
     // LOOKAHEAD: one warp per later layer, its top-k in registers (E <= 512; the same selection rule and ties)
     __shared__ short s_ah[kAhead][8];
@@ -4499,6 +4505,31 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         // (ties: the later in route order), so the hot ones are still promoted into VRAM
         unsigned int host_set = host_w;
         pt[0] = clock64();   // the weights' sum
+        if (a.d.pst != nullptr && a.layer < a.d.pst_nl) {   // (Maya-P100 TP step 7a) this route against the prediction
+            const int* pp = a.d.pst_pred + (size_t) a.layer * 8;
+            if (pp[0] >= 0) {
+                unsigned long long* c = a.d.pst;
+                for (int i = 0; i < a.k; ++i) {
+                    bool inp = false;
+                    for (int j = 0; j < 8; ++j) inp |= pp[j] == s_ids[i];
+                    const bool miss = s_tab[i] == 0ull;
+                    c[0] += 1;
+                    c[1] += inp ? 1 : 0;
+                    c[2] += miss ? 1 : 0;
+                    c[3] += miss && inp ? 1 : 0;
+                }
+                for (int j = 0; j < 8; ++j) {
+                    const int e = pp[j];
+                    if (e < 0) continue;
+                    if (a.d.tab[(size_t) a.layer * E + e] != 0ull) continue;
+                    bool used = false;
+                    for (int i = 0; i < a.k; ++i) used |= s_ids[i] == e;
+                    c[4] += 1;
+                    c[5] += used ? 1 : 0;
+                }
+                c[6] += 1;
+            }
+        }
         if (!a.fast && lane_plan) {
             int f_ram = 0, ri[8];
             unsigned int rcnt[8];
@@ -4565,10 +4596,23 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                     } else if (a.scr_used != nullptr) {
                         // a verify window: a scratch slot no earlier token of the layer took
                         const unsigned int u = *a.scr_used;
+                        // (Maya-P100 TP step 3b) ... or the one an earlier token of the layer fetched this expert to
+                        unsigned int* const scr_ids = a.scr_used + 16;
+                        int hit = -1;
+                        if (a.scr_share)
+                            for (int q = 0; q < a.n_scr && hit < 0; ++q)
+                                if (((u >> q) & 1u) && scr_ids[q] == (unsigned int) s_ids[i]) hit = q;
                         int j = 0;
-                        while (j < 8 && ((u >> j) & 1u)) ++j;
-                        if (j < 8) {
+                        while (j < a.n_scr && ((u >> j) & 1u)) ++j;   // (Maya-P100 TP step 2g: 32 under TP)
+                        if (hit >= 0) {
+                            ptr = a.d.scratch[hit];
+                            src = 0ull;
+                            s_plan[i] = ptr;
+                            s_fsrc[i] = 0ull;
+                            continue;   // (no fetch, no host read: the slot holds it already)
+                        } else if (j < a.n_scr) {
                             *a.scr_used = u | (1u << j);
+                            if (a.scr_share) scr_ids[j] = (unsigned int) s_ids[i];
                             ptr = a.d.scratch[j];
                         } else {
                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
@@ -4609,7 +4653,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         // on a 3090 + 3060, the next layer used rank 0 / 1 / 2 / 3 96 / 88 / 75 / 62 % of the time, ranks 4..7 52 .. 24 %)
         // - the first NON-resident guess is often a low rank, and a wrong copy costs the link what a right one saves
         int npf = 0;
-        if (a.pred_logits != nullptr && a.max_pf > 0 && !skipped) {
+        if (a.pred_logits != nullptr && a.max_pf > 0 && !skipped && a.d.pst == nullptr) {
             const int L1 = a.layer + 1;
             unsigned long long* sp1 = a.d.tab + 2 * (size_t) a.d.n_keys + (size_t) L1 * kSpares;
             for (int i = 0; i < a.k && i < a.pf_rank && npf < a.max_pf; ++i) {
@@ -7321,7 +7365,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                int max_prefetch, const float* ahead_logits, const float* const* ahead_bias, int n_ahead,
                int skip_from, unsigned long long cpu_plan, int promote_min, int pf_rank, int near_n, int win,
                unsigned int* scr_used, int win_n, int disk_skip_from, float disk_skip_w, float miss_skip_w,
-               int win_rows, bool resident_ok, int norm_mode) {
+               int win_rows, bool resident_ok, int norm_mode, int n_scr) {
     if (const char* why = moe_limits_error(n_embd, k, n_expert)) {   // glm-dsa: fail closed, never past x[kMaxEmbd]
         std::fprintf(stderr, "glm_fast moe_route: n_embd %d, k %d, n_expert %d refused: %s\n", n_embd, k, n_expert, why);
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
@@ -7343,6 +7387,13 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
         return v ? std::max(0.0f, (float) std::atof(v)) : 0.0f;
     }();
     a.affinity = affinity;
+    a.n_scr = std::max(1, std::min(32, n_scr));   // (Maya-P100 TP step 2g)
+    // (Maya-P100 TP step 3b) only with room for 3 x 8 claims a layer (TP's 32): a claimed slot then keeps its expert
+    static const bool scr_share_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_SCR_SHARE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    a.scr_share = scr_share_env && a.n_scr >= 24 && scr_used != nullptr ? 1 : 0;
     a.norm_mode = norm_mode;   // glm-dsa B5.1
     a.rand_seed = glmd::random_routing_seed();   // glm-dsa B15.7 (0 unless MAYA_GLM_RANDOM_ROUTING=1)
     // MAYA_GLM_RESIDENT_SKIP_W / MAYA_GLM_RESIDENT_TOPK (changes the answers; Turbo): read once; 0 = off

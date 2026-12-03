@@ -92,9 +92,9 @@ __global__ void dt_hash_kernel(const uint32_t* v, int64_t n, unsigned long long*
     atomicAdd(out, acc);
 }
 static unsigned long long dt_hash(const float* d, int64_t n, cudaStream_t s) {
-    static unsigned long long* buf = nullptr;
+    static thread_local unsigned long long* buf = nullptr;   // (Maya-P100 TP step 6ab: per thread - the TP members)
     if (buf == nullptr) cudaMallocHost(&buf, sizeof(*buf));
-    static unsigned long long* dv = nullptr;
+    static thread_local unsigned long long* dv = nullptr;
     if (dv == nullptr) cudaMalloc(&dv, sizeof(*dv));
     cudaMemsetAsync(dv, 0, sizeof(*dv), s);
     dt_hash_kernel<<<256, 256, 0, s>>>((const uint32_t*) d, n, dv);
@@ -1282,7 +1282,9 @@ bool Glm5Model::prefill_setup(std::string& err) {
                      why.substr(0, 400).c_str());
         return true;
     }
-    if (has_dsa && !glmpf::geometry_ok(g)) {   // glm-dsa B9.1: Maya's rule on glm5-next, the glm-dsa kernels' limits
+    if (has_dsa && !glmpf::geometry_ok(g) &&
+        !(tp_on() && g.arch != GlmArch::GlmDsa && g.kv_lora == 512 && g.n_head % 2 == 0 && g.kda_head_dim == 128)) {   // (Maya-P100 TP step 6a: a member's head share - the F32 attention takes a partial group)
+       // glm-dsa B9.1: Maya's rule on glm5-next, the glm-dsa kernels' limits
         std::fprintf(stderr, "glm prefill: geometry not covered by the batched kernels - token by token\n");
         return true;
     }
@@ -2396,7 +2398,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     // updates, but omit the output projection and FFN (including both mHC write halves). Split boundaries and seam
     // dumps consume these rows, so keep their full path. MAYA_GLM_PREFILL_TAIL_SKIP=0 is the A/B baseline.
     const char* tail_env = getenv("MAYA_GLM_PREFILL_TAIL_SKIP");
-    const bool tail_skip = l0_ == 0 && l1_ == g.n_layers && split_next_ == nullptr && mtp_il_ < 0 &&
+    const bool tail_skip = !tp_on() && l0_ == 0 && l1_ == g.n_layers && split_next_ == nullptr && mtp_il_ < 0 &&   // (Maya-P100 TP step 6a: every member runs the same reduces)
+                          
                            (cb_dir == nullptr || !cb_dir[0]) && (tail_env == nullptr || std::atoi(tail_env) != 0);
     // (GLM_CB_PF_TAG=<prefix> names the prompt path's files apart from the token path's; GLM_CB_PF_POS=<position>
     //  dumps that position's row when this chunk holds it, instead of the last - debug only)
@@ -2950,7 +2953,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             for (const auto& q : hp)
                 if (q.ev != nullptr) cudaStreamWaitEvent(s, q.ev, 0);
         if (S->trace) cudaEventRecord(S->tr[(size_t) il].start, s);
-        hc_read(il == l0_ ? nullptr : S->ffn, Ly.hc_attn_fn, Ly.hc_attn_scale, Ly.hc_attn_base, Ly.attn_norm);
+        const float* blk_in = il == l0_ ? nullptr : S->ffn;
+        if (tp_on() && il != l0_) {   // (Maya-P100 TP step 6a) the members' FFN parts, summed
+            if (!tp_pf_reduce(S->ffn, S->x, T, s, S->xs, err)) return false;
+            blk_in = S->x;
+        }
+        hc_read(blk_in, Ly.hc_attn_fn, Ly.hc_attn_scale, Ly.hc_attn_base, Ly.attn_norm);
         S->mark("hc", s);
         // S->R: the layer's input rows - the DFlash drafter's features when it reads this layer (the stream means go
         // out through S->mixer, which this layer's mixer writes only after)
@@ -3208,7 +3216,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         dump_row("mixer-" + std::to_string(il), S->mixer, E);
         if (glmfast::dt_on())
             std::fprintf(stderr, "DT pf %lld/%d l%d mixer=%016llx\n", (long long) p0, T, il, dt_hash(S->mixer, (int64_t) T * E, s));
-        hc_read(S->mixer, Ly.hc_ffn_fn, Ly.hc_ffn_scale, Ly.hc_ffn_base, Ly.ffn_norm);
+        const float* mix_in = S->mixer;
+        if (tp_on()) {   // (Maya-P100 TP step 6a) the members' mixer parts, summed
+            if (!tp_pf_reduce(S->mixer, S->x, T, s, S->xs, err)) return false;
+            mix_in = S->x;
+        }
+        hc_read(mix_in, Ly.hc_ffn_fn, Ly.hc_ffn_scale, Ly.hc_ffn_base, Ly.ffn_norm);
         S->mark("hc", s);
         dump_row("ffn_norm-" + std::to_string(il), S->x, E);
         // the CPU lane's x (this layer's FFN input) goes down now, under the shared expert and the routing - not
@@ -3254,11 +3267,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 Carve c{S->uni};
                 DenseBufs B = carve_dense(c, (size_t) tn, g);
                 const uint16_t* x16 = S->x16 + (size_t) t0 * E;
-                hgemm_q(Ly.ffn_gate, g.n_ff_dense, E, x16, E, B.dg, g.n_ff_dense, tn, 0.0f);
-                hgemm_q(Ly.ffn_up, g.n_ff_dense, E, x16, E, B.du, g.n_ff_dense, tn, 0.0f);
-                gb::swiglu_f16(B.dg, B.du, B.dh16, (int64_t) tn * g.n_ff_dense, g.swiglu_shexp, s);
-                if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_swiglu(B.dg, B.du, g.n_ff_dense, tn, g.swiglu_shexp, B.dh16, s);   // glm-dsa B15.1
-                hgemm_q(Ly.ffn_down, E, g.n_ff_dense, B.dh16, g.n_ff_dense, S->ffn + (size_t) t0 * E, E, tn, 0.0f);
+                const int DFF = tp_on() ? Ly.ffd : g.n_ff_dense;   // (Maya-P100 TP step 6a: a member's slice)
+                hgemm_q(Ly.ffn_gate, DFF, E, x16, E, B.dg, DFF, tn, 0.0f);
+                hgemm_q(Ly.ffn_up, DFF, E, x16, E, B.du, DFF, tn, 0.0f);
+                gb::swiglu_f16(B.dg, B.du, B.dh16, (int64_t) tn * DFF, g.swiglu_shexp, s);
+                if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_swiglu(B.dg, B.du, DFF, tn, g.swiglu_shexp, B.dh16, s);   // glm-dsa B15.1
+                hgemm_q(Ly.ffn_down, E, DFF, B.dh16, DFF, S->ffn + (size_t) t0 * E, E, tn, 0.0f);
             }
             S->mark("dense_ffn", s);
             dump_row("ffn_out-" + std::to_string(il), S->ffn, E);
@@ -3268,7 +3282,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // ---- MoE: the shared expert (sub-batches, straight into ffn), the routes, the expert groups
         Carve c{S->uni};
         MoeBufs M = carve_moe(c, (size_t) T, (size_t) S->sh_sub(), g);
-        const int FF = g.n_ff_exp * g.n_shared, NE = g.n_expert, nff = g.n_ff_exp;
+        const int nff = tp_on() ? Ly.ff : g.n_ff_exp, FF = nff * g.n_shared, NE = g.n_expert;   // (Maya-P100 TP step 6a)
         for (int t0 = 0, shs = S->sh_sub(); t0 < T; t0 += shs) {
             const int tn = std::min(shs, T - t0);
             const uint16_t* x16 = S->x16 + (size_t) t0 * E;
@@ -3944,9 +3958,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // (hb: the set's bounds on the host, d_bounds the same on the device), in parts of at most W rows
         const auto run_set = [&](const uint8_t* wbase, int n_exp, size_t stride, const int* d_bounds, const int* hb,
                                  int r0) {
+            // (Maya-P100 TP step 6ac) a TP member's gate/up rows apart from the outputs (S->mixer): sets that fit it
+            const bool sep_gu = tp_on() && pascal_mm && 2 * nff != E;
+            const int gu_cap = sep_gu ? (int) std::max<int64_t>(1, (int64_t) T * E / (2 * nff)) : (1 << 30);
             for (int i0 = 0; i0 < n_exp;) {
                 int i1 = i0 + 1;   // (one expert never has more rows than T <= W)
-                while (i1 < n_exp && hb[i1 + 1] - hb[i0] <= W) ++i1;
+                while (i1 < n_exp && hb[i1 + 1] - hb[i0] <= W && hb[i1 + 1] - hb[i0] <= gu_cap) ++i1;
                 const int a = hb[i0], nrows = hb[i1] - a;
                 int max_rows = 0;
                 for (int i = i0; i < i1; ++i) max_rows = std::max(max_rows, hb[i + 1] - hb[i]);
@@ -3971,7 +3988,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     }
 #endif
                     if (pascal_mm) {
-                        float* GU = M.OUTP + (size_t) o * E;
+                        float* GU = sep_gu ? S->mixer : M.OUTP + (size_t) o * E;   // (Maya-P100 TP step 6ac)
                         pas::Product gp;
                         gp.w = wbase + (size_t) i0 * stride;
                         gp.type = Ly.gu_type;
@@ -4742,8 +4759,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     // the last layer's write half: R = post x ffn + comb . R
     if (!tail_skip) {
         ablate(S->ffn, (int) T, s);   // (--ablate: the part's last FFN write)
+        const float* ffn_fin = S->ffn;
+        if (tp_on()) {   // (Maya-P100 TP step 6a) the members' last FFN parts, summed
+            if (!tp_pf_reduce(S->ffn, S->x, T, s, S->xs, err)) return false;
+            ffn_fin = S->x;
+        }
         if (!g.mhc()) { if (!glmpf::res_close(pio, S->ffn, err)) return false; } else   // glm-dsa B9.1: plain residual
-        gb::hc_update(S->ffn, S->R, S->post, S->comb, nullptr, T, E, s);
+        gb::hc_update(ffn_fin, S->R, S->post, S->comb, nullptr, T, E, s);
         S->mark("hc", s);
     }
     // ---- the NextN block's caches for these positions (the half that carries it): position p reads h_p and the
@@ -4995,7 +5017,49 @@ int64_t Glm5Model::prefill_floor(int64_t nn, int call_min) const {
 
 bool Glm5Model::prefill(const std::vector<int32_t>& tokens, std::string& err, int32_t next_token) {
     err.clear();
-    if (tp_on()) return false;   // tensor parallel (this version): no prompt path - the token path reads the prompt
+    if (tp_on()) {   // (Maya-P100 TP step 4a) the prompt through the TP window in chunks
+        if (tp_.rank == 0) {   // (Maya-P100 TP step 6a) ... unless the batched path takes it on every member
+            const int r = prefill_tp(tokens, err, next_token);
+            if (r > 0) return true;
+            if (r < 0) return false;
+            err.clear();
+        }
+        static const bool tp_prompt = [] {
+            const char* v = getenv("MAYA_GLM_TP_PROMPT");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        static const int tp_chunk = [] {
+            const char* v = getenv("MAYA_GLM_TP_PROMPT_T");
+            return std::max(1, std::min((int) kWinMax, v != nullptr ? std::atoi(v) : 8));
+        }();
+        if (!tp_prompt || tp_.rank != 0 || fast_ == nullptr || tokens.size() < 2) return false;
+        if (pos_ + (int64_t) tokens.size() > max_ctx_) return false;
+        const int E = g_.n_embd;
+        const bool mtp_rows = mtp_dec_ && mtp_il_ >= 0;
+        std::vector<int32_t> out((size_t) kWinMax), nxt((size_t) kWinMax);
+        const size_t N = tokens.size();
+        for (size_t c = 0; c < N; c += (size_t) tp_chunk) {
+            const int T = (int) std::min((size_t) tp_chunk, N - c);
+            const int64_t p0 = pos_;
+            if (!window(tokens.data() + c, T, out.data(), err, nullptr)) return false;
+            if (!window_commit(T, err)) return false;
+            if (!mtp_rows) continue;
+            // the NextN cache's entries p0 .. p0 + T - 1: trunk row t and the token after it
+            for (int t = 0; t < T; ++t)
+                nxt[(size_t) t] = c + (size_t) t + 1 < N ? tokens[c + (size_t) t + 1] : next_token;
+            const int n_rows = c + (size_t) T < N || next_token >= 0 ? T : T - 1;
+            if (n_rows < 1) continue;
+            if (!mtp_cache_rows(p0, n_rows, fast_->win.head_x, nxt.data(), err, true)) return false;
+            for (auto& pm : tp_peers_)
+                if (pm->mtp_il_ >= 0 && !pm->mtp_cache_rows(p0, n_rows, pm->fast_->win.head_x, nxt.data(), err, true))
+                    return false;
+            cudaSetDevice(dev_);
+        }
+        // (the last entry is written: the token path's fill of entry pos_ - 1 must not run again)
+        mtp_hx_pos_ = -1;
+        (void) E;
+        return true;
+    }
     if (prefill_tokens_dsa(tokens, next_token, err) || !err.empty()) return err.empty();   // glm-dsa B11.1: glm-dsa + NextN off the batched path (glm_dsa_mixer.cu)
     prefill_next_ = next_token;
     if (fast_ == nullptr || tokens.empty()) return false;
@@ -5676,6 +5740,175 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
         std::fprintf(stderr, "glm prefill: %lld tokens in %.1f ms with %llu decode gaps (%.1f ms of them, %.0f%%)\n",
                      (long long) n, ms, (unsigned long long) gaps_run, gaps_ms, 100.0 * gaps_ms / std::max(1.0, ms));
     return true;
+}
+
+// ---------------------------------------------------------------- tensor parallel (Maya-P100 TP step 6a)
+// Every member runs prefill_half on its own heads and FFN slice at once (the crew threads), the chunks laid out and
+// the pools' tails lent on every member, the rows embedded once; the members' partial sums meet in tp_pf_reduce.
+int Glm5Model::prefill_tp(const std::vector<int32_t>& tokens, std::string& err, int32_t next_token) {
+    static const int want = [] {
+        const char* v = getenv("MAYA_GLM_TP_PREFILL");
+        return v == nullptr ? 1 : std::atoi(v);
+    }();
+    static const int min_n = [] {
+        const char* v = getenv("MAYA_GLM_TP_PREFILL_MIN");
+        return v != nullptr ? std::max(2, std::atoi(v)) : 32;
+    }();
+    static const int cap = [] {
+        const char* v = getenv("MAYA_GLM_TP_PREFILL_T");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+    }();
+    if (want == 0 || tp_.rank != 0 || (int64_t) tokens.size() < min_n || !img_pos_.empty()) return 0;
+    std::vector<Glm5Model*> M{this};
+    for (auto& m : tp_peers_) M.push_back(m.get());
+    for (Glm5Model* m : M)
+        if (m->pf_ == nullptr || m->fast_ == nullptr || m->vis_lent_) return 0;
+    const int64_t nn = (int64_t) tokens.size();
+    if (pos_ + nn > max_ctx_) return 0;
+    {
+        std::string e;
+        if (!tp_pf_setup(e)) {
+            std::fprintf(stderr, "glm tp prefill: %s - the prompt goes through the window\n", e.c_str());
+            cudaSetDevice(dev_);
+            return 0;
+        }
+    }
+    int Tmax = pf_->T;
+    for (Glm5Model* m : M) Tmax = std::min(Tmax, m->pf_->T);
+    if (cap > 0) Tmax = std::min(Tmax, std::max(kMinPrefillChunk, cap));
+    const int Trun_max = prefill_force_chunk > 0
+                             ? std::min(Tmax, prefill_force_chunk)
+                             : maya::core::prefill_chunk_len(nn, Tmax, false, prefill_floor(nn, prefill_min_chunks));
+    progress_at("the prompt: lending the expert pool's tail");
+    int Trun = Trun_max;
+    for (;;) {
+        bool laid_out = true;
+        for (Glm5Model* m : M) {
+            cudaSetDevice(m->dev_);
+            if (!m->prefill_carve(Trun, pos_ + nn)) laid_out = false;
+        }
+        if (laid_out) break;
+        if (Trun <= kMinPrefillChunk) {
+            std::fprintf(stderr, "glm tp prefill: a chunk of %d tokens does not fit - the prompt goes through the window\n",
+                         Trun);
+            cudaSetDevice(dev_);
+            return 0;
+        }
+        Trun = std::max(kMinPrefillChunk, Trun / 2);
+        std::fprintf(stderr, "glm tp prefill: the chunk is %d tokens now (its layout did not fit)\n", Trun);
+    }
+    bool ok = true;
+    for (Glm5Model* m : M) {
+        cudaSetDevice(m->dev_);
+        if (!m->prefill_lend(err)) {
+            ok = false;
+            break;
+        }
+    }
+    const auto run_chunks = [&]() -> bool {
+        const Glm5Geometry& g = g_;
+        const int E = g.n_embd;
+        const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) pack_emb_type_);
+        if (tt == nullptr || tt->to_float == nullptr || pack_emb_src_ == nullptr) {
+            err = "glm tp prefill: no embedding dequantizer";
+            return false;
+        }
+        const size_t row_b = ggml_row_size((ggml_type) pack_emb_type_, E);
+        int Tc = pf_->T_bound;
+        for (Glm5Model* m : M) Tc = std::min(Tc, m->pf_->T_bound);
+        const int64_t pos_start = pos_;
+        const int nc = (int) ((nn + Tc - 1) / Tc);
+        bool mtp_any = false;
+        for (Glm5Model* m : M) mtp_any = mtp_any || m->mtp_il_ >= 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<int32_t> nx;
+        for (int c = 0; c < nc; ++c) {
+            const int T = (int) std::min<int64_t>(Tc, nn - (int64_t) c * Tc);
+            const int64_t p0 = pos_start + (int64_t) c * Tc;
+            for (Glm5Model* m : M) {   // (a member's pinned rows are free once its stream has read them)
+                cudaSetDevice(m->dev_);
+                if (!glmfast::cuda_ok(cudaStreamSynchronize(m->fast_->cs), "glm tp prompt embedding", err)) return false;
+            }
+            for (int t = 0; t < T; ++t)
+                tt->to_float(pack_emb_src_ + (size_t) tokens[(size_t) ((int64_t) c * Tc + t)] * row_b,
+                             pf_->emb_h + (size_t) t * E, E);
+            for (Glm5Model* m : M) {
+                PrefillState* S = m->pf_;
+                cudaSetDevice(m->dev_);
+                if (m != this) std::memcpy(S->emb_h, pf_->emb_h, (size_t) T * E * sizeof(float));
+                cudaMemcpyAsync(S->x, S->emb_h, (size_t) T * E * sizeof(float), cudaMemcpyHostToDevice, m->fast_->cs);
+                if (g.mhc()) gb::embed_rows(S->x, S->R, T, E, m->fast_->cs);
+                else cudaMemcpyAsync(S->R, S->x, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToDevice, m->fast_->cs);
+                m->pos_ = p0;
+                S->chunk_i = c + 1;
+                S->chunk_n = nc;
+            }
+            nx.clear();
+            if (mtp_any) {
+                nx.resize((size_t) T);
+                for (int t = 0; t < T; ++t) {
+                    const int64_t j = (int64_t) c * Tc + t + 1;
+                    nx[(size_t) t] = j < nn ? tokens[(size_t) j] : next_token;
+                }
+            }
+            if (!tp_run_members(
+                    [&](int i, std::string& e) {
+                        Glm5Model* m = M[(size_t) i];
+                        cudaSetDevice(m->dev_);
+                        return m->prefill_half(p0, T, e, m->mtp_il_ >= 0 && !nx.empty() ? nx.data() : nullptr, nullptr);
+                    },
+                    err))
+                return false;
+            for (Glm5Model* m : M) m->pos_ = p0 + T;
+            ++pf_->chunks;
+            if (prefill_progress && c + 1 < nc && !prefill_progress(pos_ - pos_start, nn)) {
+                err = "cancelled";
+                return false;
+            }
+        }
+        for (Glm5Model* m : M) {
+            cudaSetDevice(m->dev_);
+            if (!glmfast::cuda_ok(cudaStreamSynchronize(m->fast_->cs), "glm tp prefill compute", err) ||
+                !glmfast::cuda_ok(cudaStreamSynchronize(m->fast_->copy), "glm tp prefill copies", err))
+                return false;
+        }
+        cudaSetDevice(dev_);
+        if (gb::launch_errors() > 0 || maya::kernels::glmf::launch_errors() > 0 || mmq::launch_errors() > 0) {
+            err = "glm tp prefill: " +
+                  std::to_string(gb::launch_errors() + maya::kernels::glmf::launch_errors() + mmq::launch_errors()) +
+                  " kernel launch(es) failed (see stderr)";
+            return false;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        pf_->ms += ms;
+        for (Glm5Model* m : M) m->pf_->tokens += nn;
+        std::fprintf(stderr, "glm tp prefill: %lld tokens in %.1f ms (%.0f tok/s), %d chunk%s of %d tokens on %d members\n",
+                     (long long) nn, ms, 1000.0 * (double) nn / std::max(1e-3, ms), nc, nc == 1 ? "" : "s", Tc,
+                     (int) M.size());
+        return true;
+    };
+    if (ok) {
+        try {
+            ok = run_chunks();
+        } catch (const std::exception& e) {
+            err = e.what();
+            ok = false;
+        }
+    }
+    progress_at("the prompt: returning the expert pool's tail");
+    for (Glm5Model* m : M) {
+        std::string re;
+        cudaSetDevice(m->dev_);
+        if (!m->prefill_return(re)) {
+            if (ok) err = re;
+            ok = false;
+        }
+    }
+    cudaSetDevice(dev_);
+    if (!ok) return -1;
+    prefill_next_ = next_token;
+    mtp_hx_pos_ = -1;   // (the NextN cache's last entry is written: the token path's fill of pos_ - 1 must not run again)
+    return 1;
 }
 
 }  // namespace maya::core

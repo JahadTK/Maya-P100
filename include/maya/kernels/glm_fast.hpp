@@ -336,6 +336,10 @@ struct MoeDev {
     // (1 moe_wait, 2 the CPU lane's answer, 3 a deferred CPU answer, 4 a rows step's CPU answer, 5 wait_fetch), [2] the
     // seq it waited for, [3] the seq it saw.  Only written when a wait times out (~25-60 s): the stall report reads it
     unsigned int* wait_diag = nullptr;
+    // (Maya-P100 TP step 7a) MAYA_GLM_PRED_STAT: the prediction for layer L at row L (8 ids, -1 none) and the counts
+    int* pst_pred = nullptr;
+    unsigned long long* pst = nullptr;   // [8] device
+    int pst_nl = 0;
 };
 /// The widest residual the host-mapped routing structs below carry (glm5-next 4096, glm-dsa 6144).
 constexpr int kMaxEmbd = 8192;
@@ -435,7 +439,8 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                const float* const* ahead_bias = nullptr, int n_ahead = 0, int skip_from = 8,
                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
-               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp);
+               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp,
+               int n_scr = 8);   // (Maya-P100 TP step 2g: a TP window's scratch slots, up to 32)
 /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
 /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
 /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and

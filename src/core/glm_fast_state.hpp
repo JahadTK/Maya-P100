@@ -830,6 +830,8 @@ struct Glm5Model::FastState {
     // scratch slots of their own (they name earlier rows'), so they group only while every expert is in VRAM
     int rows_scr_rows = 0;
     std::vector<uint8_t*> stage;   // pinned: disk reads when no RAM slot is free
+    struct TpWarmJob { int il, e; uint8_t* dst; bool vram; };   // (Maya-P100 TP step 5a)
+    std::vector<TpWarmJob> tp_warm;   // (Maya-P100 TP step 5a) the warm-up's jobs, left for tp_warm_all
     size_t stage_bytes = 0;        // ... each (an expert's blob); the start's uploads go through stage[0] too
     std::mutex mu;   // the service thread vs the between-token boundary
     std::unique_ptr<glmfast::Workers> workers;   // parallel disk reads
@@ -1093,6 +1095,8 @@ namespace glmfast {
 /// this member's slice in place - gate and up rows [f0, f0 + ff), every down row's columns [f0, f0 + ff) - at the
 /// layout of Ly.gu_bytes / Ly.d_row (Ly.blob bytes).
 void tp_compact(uint8_t* blob, const Glm5Model::FastState::Layer& Ly, int n_embd);
+// (Maya-P100 TP step 5a) the member's slice of a whole expert at src (the shard's layout) into dst (the slot's)
+void tp_compact_to(uint8_t* dst, const uint8_t* src, const Glm5Model::FastState::Layer& Ly, int n_embd);
 }  // namespace glmfast
 
 // KV streaming (Glm5Model::kv_stream_setup): per DSA layer of this part (the NextN block's too), its latent cache in

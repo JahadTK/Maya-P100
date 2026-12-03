@@ -1145,7 +1145,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         at, (size_t) (2 * F->n_keys + NL * gf::kSpares) * sizeof(unsigned long long));
     F->md.tab = F->tab;
     F->md.n_keys = F->n_keys;
-    F->md.scratch = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
+    F->md.scratch = (unsigned long long*) fa_take_b(at, 32 * sizeof(unsigned long long));   // (Maya-P100 TP step 2g)
     F->md.fetch_src = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
     for (int b2 = 0; b2 < 2; ++b2) {
         F->pf_buf[b2] = (unsigned long long*) fa_take_b(at, 16 * sizeof(unsigned long long));
@@ -1213,6 +1213,20 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->resp_h = (gf::MoeResponse*) hp;
     cudaHostGetDevicePointer(&dp, hp, 0);
     F->md.resp = dp;
+    if (getenv("MAYA_GLM_PRED_STAT") != nullptr && std::atoi(getenv("MAYA_GLM_PRED_STAT")) != 0) {   // (Maya-P100 TP step 7a)
+        const int nl = g.n_layers + 2;
+        if (cudaMalloc((void**) &F->md.pst_pred, (size_t) nl * 8 * sizeof(int)) == cudaSuccess &&
+            cudaMalloc((void**) &F->md.pst, 8 * sizeof(unsigned long long)) == cudaSuccess) {
+            cudaMemset(F->md.pst_pred, 0xFF, (size_t) nl * 8 * sizeof(int));
+            cudaMemset(F->md.pst, 0, 8 * sizeof(unsigned long long));
+            F->md.pst_nl = nl;
+            std::fprintf(stderr, "glm fast: CUDA%d prediction stats on (MAYA_GLM_PRED_STAT; the prefetch copies off)\n", dev_);
+        } else {
+            cudaGetLastError();
+            F->md.pst_pred = nullptr;
+            F->md.pst = nullptr;
+        }
+    }
     // the stall report's view of the device's given-up waits (#860); without it the waits only stay unreported
     if (cudaHostAlloc((void**) &F->wait_diag_h, 8 * sizeof(unsigned int), cudaHostAllocMapped) == cudaSuccess) {
         std::memset(F->wait_diag_h, 0, 8 * sizeof(unsigned int));
@@ -1248,7 +1262,7 @@ bool Glm5Model::fast_setup(std::string& err) {
     }
     // the one-GPU MTP decode (glm_mtp.cu; load_pack loaded the NextN block for it): the same window, the NextN cache
     // fill's rows, the draft head and the chain's token_embd - before the pool too; without them, token by token
-    if (mtp_il_ >= 0 && split_next_ == nullptr && l0_ == 0 && !dflash_on_ &&
+    if (mtp_il_ >= 0 && split_next_ == nullptr && l0_ == 0 && !dflash_on_ && (!tp_on() || tp_.head) &&
         mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa)) {
         std::string werr;
         if (win_reserve(werr) && mtp_cache_setup(werr)) {
@@ -1257,6 +1271,10 @@ bool Glm5Model::fast_setup(std::string& err) {
         } else {
             std::fprintf(stderr, "glm mtp: CUDA%d %s - decoding token by token\n", dev_, werr.c_str());
         }
+    } else if (tp_on() && !tp_.head && mtp_il_ >= 0) {   // (Maya-P100) a TP member's slice of the block: its cache rows
+        std::string werr;
+        if (!win_reserve(werr) || !mtp_cache_setup(werr))
+            std::fprintf(stderr, "glm mtp: CUDA%d %s - the TP member's NextN cache did not set up\n", dev_, werr.c_str());
     }
     // several conversations drafting with the NextN block (MAYA_GLM_MULTI_MTP, glm_mtp_rows.cu): the commit's replay
     // scratch on every part; on the part with the block, its cache rows' buffers and the draft head's rows - the
@@ -1304,16 +1322,17 @@ bool Glm5Model::fast_setup(std::string& err) {
     if (n_moe > 0) {
         // the scratch slots: a fetched expert that found no spare lands here (8 = one per routed entry)
         const size_t sstride = (blob_max + 255u) & ~(size_t) 255u;
-        if (cudaMalloc(&F->scratch, 8 * sstride) != cudaSuccess) {
+        const int n_scr = tp_on() ? 32 : 8;   // (Maya-P100 TP step 2g: a TP window's routes may claim 32)
+        if (cudaMalloc(&F->scratch, (size_t) n_scr * sstride) != cudaSuccess) {
             err = "glm fast: the scratch slots did not allocate";
             return false;
         }
-        F->scratch_bytes = 8 * sstride;
+        F->scratch_bytes = (size_t) n_scr * sstride;
         glmd::graph_generation_bump("moe scratch slots");   // glm-dsa B15.6
         {
-            unsigned long long sp[8];
-            for (int i = 0; i < 8; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
-            cudaMemcpy(F->md.scratch, sp, sizeof sp, cudaMemcpyHostToDevice);
+            unsigned long long sp[32];
+            for (int i = 0; i < n_scr; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
+            cudaMemcpy(F->md.scratch, sp, (size_t) n_scr * sizeof(unsigned long long), cudaMemcpyHostToDevice);
         }
         // MAYA_GLM_GROUP_EXPERTS (the batched rows' experts, each once for its group: glm_rows.cu): every row of a
         // group routes before the group's experts run, so a row's fetched experts cannot share the 8 slots above (the
@@ -3078,7 +3097,7 @@ void Glm5Model::lane_experts(glmfast::Workers& pool, uint8_t* act, uint8_t* hq, 
     const auto& Ly = F->L[(size_t) il];
     const auto& nf = F->cpu_fmt[(size_t) il];
     namespace kc = maya::kernels::cpu;
-    const int n_ff = g.n_ff_exp, n_embd = g.n_embd;
+    const int n_ff = tp_on() ? Ly.ff : g.n_ff_exp, n_embd = g.n_embd;   // (Maya-P100 TP step 3a)
     if (glmtier::cpu_experts(*F, g, il, ne, blob, w, x, out)) return;   // glm-dsa B8.4: node-split experts
     // one job per pool thread: a contiguous run of the call's rows, the experts' gate/up rows end to end (then the
     // down rows likewise), the weighted sum after.  Each thread streams its share in one piece - 2-socket Xeon, 5
@@ -3483,7 +3502,7 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
     const auto& Ly = F->L[(size_t) il];
     const auto& nf = F->cpu_fmt[(size_t) il];
     namespace kc = maya::kernels::cpu;
-    const int n_ff = g.n_ff_exp, n_embd = g.n_embd, K = g.n_exp_used;
+    const int n_ff = tp_on() ? Ly.ff : g.n_ff_exp, n_embd = g.n_embd, K = g.n_exp_used;   // (Maya-P100 TP step 3a)
     auto& C = F->cpu_win;
     constexpr int kMaxE = kWinMax * 8;
     const auto t0 = std::chrono::steady_clock::now();
@@ -3732,7 +3751,7 @@ void Glm5Model::fast_cpu_experts(int il, int ne, const uint8_t* const* blob, con
     const auto& Ly = F->L[(size_t) il];
     const auto& nf = F->cpu_fmt[(size_t) il];
     namespace kc = maya::kernels::cpu;
-    const int n_ff = g.n_ff_exp, n_embd = g.n_embd;
+    const int n_ff = tp_on() ? Ly.ff : g.n_ff_exp, n_embd = g.n_embd;   // (Maya-P100 TP step 3a)
     lane_experts(*F->cpu_pool, F->cpu_act.data(), F->cpu_hq.data(), F->cpu_ff.data(), F->cpu_dn.data(),
                  F->cpu_x3.data(), il, ne, blob, w, x, out);
     // MAYA_GLM_CPU_LANE_VERIFY=1 (debug, slow): the same experts in double precision from ggml's dequantised rows;
@@ -4054,7 +4073,8 @@ static unsigned long long lane_plan(double c_ms, double p_ms, std::string* tab =
 bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
-    if (tp_on()) {   // tensor parallel (this version): every expert slice in VRAM, no CPU lane
+    // (Maya-P100 TP step 3a) tensor parallel: the lane computes this member's slices (Ly.ff wide) of its RAM-tier experts
+    if (tp_on() && getenv("MAYA_GLM_TP_NO_LANE") != nullptr) {
         F->cpu_fmt.assign(F->L.size(), maya::kernels::cpu::NativeFmt{});
         return true;
     }
@@ -4157,7 +4177,8 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         }
         std::string e2;
         kc::NativeFmt f;
-        if (kc::native_fmt(Ly.gu_type, Ly.d_type, g.n_embd, g.n_ff_exp, f, e2) && f.h_bytes <= kc::kNativeHBytes)
+        if (kc::native_fmt(Ly.gu_type, Ly.d_type, g.n_embd, tp_on() ? Ly.ff : g.n_ff_exp, f, e2) &&   // (Maya-P100 TP step 3a)
+            f.h_bytes <= kc::kNativeHBytes)
             F->cpu_fmt[(size_t) il] = f;
         if (il_cal < 0 && F->cpu_fmt[(size_t) il].n_ff > 0) il_cal = il;
     }
@@ -5033,6 +5054,26 @@ bool Glm5Model::fast_warm(std::string& err) {
         return std::make_pair(shard_a, off_a) < std::make_pair(shard_b, off_b);
     });
     for (size_t i = 0; i < jobs.size(); ++i) n_moved += jobs[i].dst != slot_order[i];
+    // (Maya-P100 TP step 5a) tensor parallel: the tables now, the reads once for every member (tp_warm_all)
+    static const bool tp_shared_warm = [] {
+        const char* v = getenv("MAYA_GLM_TP_SHARED_WARM");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    bool any_x3 = false;
+    for (int il = l0_; il < lt_; ++il) any_x3 = any_x3 || pack_layers_[(size_t) il].x_cb >= 0;
+    if (tp_on() && tp_shared_warm && !any_x3 && !seq && F->stage.size() >= 8) {
+        F->tp_warm.clear();
+        for (const auto& j : jobs) F->tp_warm.push_back(FastState::TpWarmJob{j.il, j.e, j.dst, j.vram});
+        if (const cudaError_t ue = upload_staged(F->stage[0], F->stage_bytes, F->tab, th.data(),
+                                                 th.size() * sizeof(unsigned long long));
+            ue != cudaSuccess) {
+            err = std::string("glm fast: the warmed expert tables did not upload (") + cudaGetErrorString(ue) + ")";
+            return false;
+        }
+        std::fprintf(stderr, "glm fast: CUDA%d tiers planned: %zu experts - read once for all TP members after the "
+                             "load (MAYA_GLM_TP_SHARED_WARM)\n", dev_, jobs.size());
+        return true;
+    }
     // stream them: 8 experts per batch, 3 slices each in parallel; VRAM ones through the pinned staging
     size_t done_bytes = 0, total_bytes = 0;
     for (const auto& j : jobs) total_bytes += F->L[(size_t) j.il].blob;
@@ -5128,6 +5169,102 @@ bool Glm5Model::fast_warm(std::string& err) {
                  jobs.size(), (double) total_bytes / 1e9, s, (double) total_bytes / 1e6 / std::max(1e-9, s),
                  how.c_str());
     if (glmwarm::sum_on()) glmwarm::print_digest(*this);   // glm-dsa B8.1: MAYA_GLM_WARM_SUM
+    return true;
+}
+
+// (Maya-P100 TP step 5a) every member's deferred warm-up in one pass over the experts: each whole expert read once into
+// member 0's staging, the peers' slices copied out of it, then member 0's (in place)
+bool Glm5Model::tp_warm_all(std::string& err) {
+    if (!tp_on() || tp_.rank != 0 || fast_ == nullptr) return true;
+    std::vector<Glm5Model*> M{this};
+    for (auto& m : tp_peers_) M.push_back(m.get());
+    const size_t nj = fast_->tp_warm.size();
+    for (Glm5Model* m : M)
+        if (m->fast_ == nullptr || m->fast_->tp_warm.size() != nj) {
+            if (nj == 0) return true;   // (nothing deferred)
+            err = "glm tp: the members' warm-up plans differ in length - MAYA_GLM_TP_SHARED_WARM=0";
+            return false;
+        }
+    if (nj == 0) return true;
+    for (size_t i = 0; i < nj; ++i)
+        for (Glm5Model* m : M)
+            if (m->fast_->tp_warm[i].il != fast_->tp_warm[i].il || m->fast_->tp_warm[i].e != fast_->tp_warm[i].e) {
+                err = "glm tp: the members' warm-up plans differ - MAYA_GLM_TP_SHARED_WARM=0";
+                return false;
+            }
+    FastState* F = fast_;
+    const Glm5Geometry& g = g_;
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t done = 0, total = 0;
+    for (const auto& J : F->tp_warm) {
+        const auto& Ly = F->L[(size_t) J.il];
+        total += 2 * Ly.src_gu + Ly.src_dn;
+    }
+    int last_pct = -1;
+    for (size_t b = 0; b < nj; b += 8) {
+        const int nb = (int) std::min<size_t>(8, nj - b);
+        F->workers->run(nb * 3, [&](int job) {
+            const auto& J = F->tp_warm[b + (size_t) (job / 3)];
+            const int role = job % 3;
+            const auto& Ly = F->L[(size_t) J.il];
+            const auto& nl = pack_layers_[(size_t) J.il];
+            const Shard& sh = pack_shards_[(size_t) (role == 0 ? nl.gate_shard : role == 1 ? nl.up_shard : nl.down_shard)];
+            const uint64_t so = role == 0   ? nl.gate_off + (uint64_t) J.e * Ly.src_gu
+                                : role == 1 ? nl.up_off + (uint64_t) J.e * Ly.src_gu
+                                            : nl.down_off + (uint64_t) J.e * Ly.src_dn;
+            read_slice(sh, so, role == 2 ? Ly.src_dn : Ly.src_gu,
+                       F->stage[(size_t) (job / 3)] + (role == 0 ? 0 : role == 1 ? Ly.src_gu : 2 * Ly.src_gu));
+        });
+        // the peers' slices out of member 0's staging, then member 0's own (in place, last)
+        for (int mi = (int) M.size() - 1; mi >= 0; --mi) {
+            Glm5Model* m = M[(size_t) mi];
+            FastState* Fm = m->fast_;
+            cudaSetDevice(m->dev_);
+            for (int k = 0; k < nb; ++k) {
+                const auto& J = Fm->tp_warm[b + (size_t) k];
+                const auto& Ly = Fm->L[(size_t) J.il];
+                const uint8_t* src = F->stage[(size_t) k];
+                if (m == this) {
+                    glmfast::tp_compact(F->stage[(size_t) k], Ly, g.n_embd);
+                    if (!J.vram) std::memcpy(J.dst, F->stage[(size_t) k], Ly.blob);
+                    else cudaMemcpyAsync(J.dst, F->stage[(size_t) k], Ly.blob, cudaMemcpyHostToDevice, Fm->copy);
+                } else if (!J.vram) {
+                    glmfast::tp_compact_to(J.dst, src, Ly, g.n_embd);
+                } else {
+                    glmfast::tp_compact_to(Fm->stage[(size_t) k], src, Ly, g.n_embd);
+                    cudaMemcpyAsync(J.dst, Fm->stage[(size_t) k], Ly.blob, cudaMemcpyHostToDevice, Fm->copy);
+                }
+            }
+        }
+        for (Glm5Model* m : M) {
+            cudaSetDevice(m->dev_);
+            cudaStreamSynchronize(m->fast_->copy);
+        }
+        for (int k = 0; k < nb; ++k) {
+            const auto& Ly = F->L[(size_t) F->tp_warm[b + (size_t) k].il];
+            done += 2 * Ly.src_gu + Ly.src_dn;
+        }
+        const int pct = (int) (100.0 * (double) done / (double) std::max<size_t>(1, total));
+        if (pct / 10 != last_pct / 10) {
+            last_pct = pct;
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "glm tp: warming every member's tiers %d%% (%.1f of %.1f GB read, %.0f s)\n", pct,
+                         (double) done / 1e9, (double) total / 1e9, s);
+        }
+    }
+    cudaSetDevice(dev_);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "glm tp: every member's tiers warm: %zu experts (%.1f GB read once) in %.0f s (%.1f MB/s)\n",
+                 nj, (double) total / 1e9, s, (double) total / 1e6 / std::max(1e-9, s));
+    for (Glm5Model* m : M) {
+        m->fast_->tp_warm.clear();
+        m->fast_->tp_warm.shrink_to_fit();
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("glm tp: the shared warm-up: ") + cudaGetErrorString(e);
+        return false;
+    }
     return true;
 }
 
@@ -6339,6 +6476,30 @@ void Glm5Model::fast_read_part(int il, int e, int role, uint8_t* blob, int chunk
         return;
     }
     const Shard& sh = pack_shards_[(size_t) (role == 0 ? nl.gate_shard : role == 1 ? nl.up_shard : nl.down_shard)];
+    if (tp_on()) {   // (Maya-P100 TP step 6a) a member's slice from the full tensors: gate / up rows f0 .. f0 + ff
+        // (contiguous), the down rows' columns from f0 (a run of whole rows read, each row's piece kept)
+        if (role < 2) {
+            const size_t gu_row = Ly.gu_bytes / (size_t) Ly.ff;
+            const uint64_t o2 = (role == 0 ? nl.gate_off : nl.up_off) + (uint64_t) e * Ly.src_gu + (uint64_t) Ly.f0 * gu_row;
+            const size_t len = Ly.gu_bytes;
+            const size_t piece = ((len + (size_t) n_chunks - 1) / (size_t) n_chunks + 4095) & ~(size_t) 4095;
+            const size_t c0 = std::min(len, (size_t) chunk * piece), c1 = std::min(len, c0 + piece);
+            if (c1 > c0) read_slice(sh, o2 + c0, c1 - c0, blob + (role == 0 ? 0 : Ly.gu_bytes) + c0);
+            return;
+        }
+        const int En = g_.n_embd;
+        const int r0 = (int) ((int64_t) En * chunk / n_chunks), r1 = (int) ((int64_t) En * (chunk + 1) / n_chunks);
+        if (r1 <= r0) return;
+        static thread_local std::vector<uint8_t> tmp;
+        const size_t need = (size_t) (r1 - r0) * Ly.src_d_row;
+        if (tmp.size() < need) tmp.resize(need);
+        read_slice(sh, nl.down_off + (uint64_t) e * Ly.src_dn + (uint64_t) r0 * Ly.src_d_row, need, tmp.data());
+        const size_t o = Ly.f0 > 0 ? gf::row_bytes(Ly.d_type, Ly.f0) : 0;
+        for (int r = r0; r < r1; ++r)
+            std::memcpy(blob + Ly.down_off + (size_t) r * Ly.d_row, tmp.data() + (size_t) (r - r0) * Ly.src_d_row + o,
+                        Ly.d_row);
+        return;
+    }
     const uint64_t off = role == 0   ? nl.gate_off + (uint64_t) e * Ly.gu_bytes
                          : role == 1 ? nl.up_off + (uint64_t) e * Ly.gu_bytes
                                      : nl.down_off + (uint64_t) e * Ly.dn_bytes;
@@ -7298,6 +7459,19 @@ int glmfast::trunk_skip_from(int il) {
 }
 
 bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wait) {
+    if (fast_->md.pst != nullptr && il + 1 == l1_) {   // (Maya-P100 TP step 7a) every 400 tokens
+        static uint64_t n_tok[16] = {};
+        if (++n_tok[dev_ & 15] % 400 == 0) {
+            unsigned long long c[8] = {};
+            cudaStreamSynchronize(fast_->cs);
+            cudaMemcpy(c, fast_->md.pst, sizeof(c), cudaMemcpyDeviceToHost);
+            const auto pc = [](unsigned long long a, unsigned long long b) { return b ? 100.0 * (double) a / (double) b : 0.0; };
+            std::fprintf(stderr, "glm pred stat CUDA%d (%llu routes): routed %llu, %.1f%% in the prediction | misses %llu "
+                                 "(%.2f a route), %.1f%% predicted | predicted not in VRAM %llu (%.2f a route), %.1f%% used\n",
+                         dev_, c[6], c[0], pc(c[1], c[0]), c[2], c[6] ? (double) c[2] / (double) c[6] : 0.0, pc(c[3], c[2]),
+                         c[4], c[6] ? (double) c[4] / (double) c[6] : 0.0, pc(c[5], c[4]));
+        }
+    }
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
     cudaStream_t s = F->cs;
@@ -7891,6 +8065,8 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         err = "glm mtp: no draft block on this half";
         return false;
     }
+    // (Maya-P100) tensor parallel: member 0's call runs the step on every member (fast_mtp_tp, glm_tp.cu)
+    if (tp_on() && tp_.head && !tp_in_mtp_) return fast_mtp_tp(p, next_tok, err, step, sub, read_back, emb_staged, head);
     const auto& Ly = F->L[(size_t) il];
     const int E = g.n_embd;
     static const bool full_head = [] {
@@ -7939,14 +8115,42 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         err = "glm mtp: eh_proj";
         return false;
     }
+    // (Maya-P100 debug: MAYA_GLM_MTP_NANCHK)
+    static const bool nanchk = getenv("MAYA_GLM_MTP_NANCHK") != nullptr;
+    static std::atomic<int> nan_lines{0};
+    const auto chk = [&](const char* nm, const float* d, int64_t nn) {
+        if (!nanchk || nan_lines.load() >= 24) return;
+        cudaStreamSynchronize(s);
+        std::vector<float> h((size_t) nn);
+        cudaMemcpy(h.data(), d, (size_t) nn * sizeof(float), cudaMemcpyDeviceToHost);
+        int64_t bad = 0, first = -1;
+        double mx = 0;
+        for (int64_t i = 0; i < nn; ++i) {
+            if (!std::isfinite(h[(size_t) i])) { if (first < 0) first = i; ++bad; }
+            else mx = std::max(mx, (double) std::fabs(h[(size_t) i]));
+        }
+        if (bad > 0 || nan_lines.load() < 6)
+            if (nan_lines.fetch_add(1) < 24)
+                std::fprintf(stderr, "glm nanchk: CUDA%d p %lld step %d %s: %lld of %lld non-finite (first %lld), max |x| %.3g\n",
+                             dev_, (long long) p, step, nm, (long long) bad, (long long) nn, (long long) first, mx);
+    };
+    chk("mtp_h (eh_proj)", F->mtp_h, E);
     gf::rms_q8(F->mtp_h, nullptr, Ly.attn_norm, g.norm_eps, E, F->x, F->xq, s);
     if (glmfast::submit_every() > 0) glmfast::submit_queued(s);   // (Windows HIP: the GPU starts while the rest queues)
     if (!fast_dsa(il, p, err)) return false;
+    chk("qr", F->qr, g.q_lora);
+    chk("q (q_b)", F->q, (int64_t) g.n_head * g.qk_nope);
+    chk("mixer (own part)", F->mixer, E);
+    if (tp_on()) tp_all_reduce(F->mixer, s);   // (Maya-P100) the members' parts of the block's mixer, summed
+    chk("mixer (summed)", F->mixer, E);
     gf::rms_q8(F->mtp_h, F->mixer, Ly.ffn_norm, g.norm_eps, E, F->x, F->xq, s);
     bool pf_pending = false;
     if (!fast_moe(il, pf_pending, err)) return false;
+    chk("ffn (own part)", F->ffn, E);
+    if (tp_on()) tp_all_reduce(F->ffn, s);   // (Maya-P100) ... and of its FFN
+    chk("ffn (summed)", F->ffn, E);
     gf::rms_q8(F->mtp_h, F->ffn, Ly.shnorm, g.norm_eps, E, F->head_x, F->head_xq, s);
-    if (!head) return true;   // (the caller runs the head: several conversations' steps through it at once)
+    if (!head || (tp_on() && !tp_.head)) return true;   // (the caller runs the head; under TP member 0 holds it)
     const WSlot& ow = ws_map_.at("output.weight");
     gf::MvJob o[2];
     o[0] = {ow.q, F->head_xq, F->head_x, F->mtp_logits, nullptr, 1.0f, ow.type, E, g.n_vocab};

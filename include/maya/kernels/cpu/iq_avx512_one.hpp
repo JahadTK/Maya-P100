@@ -12,5 +12,9 @@ bool iq512_one_supported(int ggml_type) noexcept;
 /// out[t][r] = w_r . a[t], rows [r0, r1), each token on its own (the same shape as iq512_rows)
 void iq512_one_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                     float* const* out, int r0, int r1);
+// (Maya-P100 step 8a) the same rows in AVX-512BW + BMI2 (no VBMI), iq_avx512bw_one.cpp; only with MAYA_IQ512_BW=1
+bool iq512bw_one_supported(int ggml_type) noexcept;
+void iq512bw_one_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                      float* const* out, int r0, int r1);
 
 }  // namespace maya::kernels::cpu

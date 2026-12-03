@@ -113,6 +113,8 @@ void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, fl
 }
 
 bool iq512_one_supported(int) noexcept { return false; }
+bool iq512bw_one_supported(int) noexcept { return false; }   // (Maya-P100 step 8a)
+void iq512bw_one_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 void iq512_one_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-512 one-token i-quant kernel");
 }

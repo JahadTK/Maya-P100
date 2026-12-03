@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-PROMPT_SIZES = (2048, 8192)
+PROMPT_SIZES = tuple(int(x) for x in __import__("os").environ.get("MAYA_BENCH_PROMPT_SIZES", "2048,8192").split(","))   # GupLLM: MAYA_BENCH_PROMPT_SIZES
 DECODE_TOKENS = 256
 REPEATS = 3
 WARM_TOKENS = 32

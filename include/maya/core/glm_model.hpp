@@ -418,6 +418,12 @@ public:
     };
     TpCut tp_cut(const std::string& name) const;
     void tp_all_reduce(float* buf, cudaStream_t s);
+    void tp_all_reduce_rows(float* buf, int rows, cudaStream_t s);   // (Maya-P100) a window's rows at once
+    bool fast_mtp_tp(int64_t p, int32_t next_tok, std::string& err, int step, bool sub, bool read_back,
+                     const float* emb_staged, bool head);             // (Maya-P100) a draft step on every member
+    bool tp_in_mtp_ = false;                                          // (Maya-P100) inside fast_mtp_tp's fan-out
+    bool window_tp(const int32_t* tokens, int T, int32_t* out, std::string& err,
+                   const maya::kernels::SamplerParams* sp);          // (Maya-P100) the verify window under TP
     bool fast_token_tp(int32_t token, std::string& err);
     void tp_destroy();
     // parallel split load: parts take the RAM budget in part order, then pin their RAM tiers in part order too
@@ -712,6 +718,7 @@ public:
     std::string profile_path_;                             // --expert-profile (empty: the pack's own files)
     std::vector<std::pair<int32_t, int32_t>> profile_;     // its ranked (layer, expert) pairs, read by fast_setup
     bool fast_warm(std::string& err);                      // load-time: stream every expert into the tiers
+    bool tp_warm_all(std::string& err);                    // (Maya-P100 TP step 5a) the members' deferred warm-ups, one read
     bool fast_cpu_lane_setup(std::string& err);            // MAYA_GLM_CPU_LANE: the pool, its calibration, the split
     bool fast_helper_setup(std::string& err);              // MAYA_GLM_EXPERT_HELPER: complementary GPU cache
     bool fast_helper_adapt(std::string& err);              // helper-only, at an idle boundary
@@ -1197,6 +1204,11 @@ public:
     /// left; no logits.  false with `err` empty when the fast path has no prompt path (feed them to forward()).
     bool prefill(const std::vector<int32_t>& tokens, std::string& err, int32_t next_token = -1);
     bool prefill_run(const std::vector<int32_t>& tokens, std::string& err);   // prefill() between lend and return
+    // (Maya-P100 TP step 6a) the batched prompt path on every TP member at once: 1 done, 0 not taken, -1 failed
+    int prefill_tp(const std::vector<int32_t>& tokens, std::string& err, int32_t next_token);
+    bool tp_pf_setup(std::string& err);   // (Maya-P100 TP step 6a) the peer all-reduce's buffers, streams, events
+    bool tp_pf_reduce(float* buf, float* out, int rows, cudaStream_t s, cudaStream_t fence, std::string& err);
+    bool tp_run_members(const std::function<bool(int, std::string&)>& f, std::string& err);
     bool prefill_stream_early(int64_t p0, int T, int chunk, bool pipelined, std::string& err);   // glm-dsa B9.9
     int prefill_chunk() const;                             // tokens per chunk (0: no prompt path)
     /// Called (from any thread) when a chunk has gone through every layer: (positions done, total); false cancels

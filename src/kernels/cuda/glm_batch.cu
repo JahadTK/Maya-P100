@@ -723,11 +723,14 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
     const int* cl = cells_all + (size_t) t * n_sel_max;
     float q0[16], q1[16];
     {
+        // (Maya-P100 TP step 6a: a TP member's head share is no whole number of groups - the heads past n_head read
+        // zeros and write nothing; n_head is even, so a warp's two heads are both in or both out)
+        const bool hv = h0 + 2 * warp < n_head;
         const float* qa = q_abs + ((size_t) t * n_head + h0 + 2 * warp) * KV;
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            q0[j] = qa[lane + 32 * j];
-            q1[j] = qa[KV + lane + 32 * j];
+            q0[j] = hv ? qa[lane + 32 * j] : 0.0f;
+            q1[j] = hv ? qa[KV + lane + 32 * j] : 0.0f;
         }
     }
     float acc0[MB_HG], acc1[MB_HG];
@@ -805,6 +808,7 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
     for (int hh = 0; hh < MB_HG; ++hh) {
         const float L = s_l[hh];
         const float inv = L > 0.0f ? 1.0f / L : 0.0f;
+        if (h0 + hh >= n_head) continue;
         float* o = ctx + ((size_t) t * n_head + h0 + hh) * KV;
         o[tid] = acc0[hh] * inv;
         o[tid + 256] = acc1[hh] * inv;
@@ -2651,12 +2655,12 @@ bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, i
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
               int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
     if (T <= 0) return;
-    if (kv_lora != 512 || n_head % MB_HG != 0) {
+    if (kv_lora != 512 || n_head % 2 != 0) {   // (Maya-P100 TP step 6a: a partial last group of 16 on the F32 kernel)
         std::fprintf(stderr, "glm_batch mla_attn: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
         g_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const dim3 grid((unsigned) T, (unsigned) (n_head / MB_HG));
+    const dim3 grid((unsigned) T, (unsigned) ((n_head + MB_HG - 1) / MB_HG));
 #if !defined(MAYA_USE_HIP)
     // per device, the prompt attention kernel: 0 not chosen yet, 1 tensor cores with O in shared memory (91 KB: Volta,
     // and Ampere+ with MAYA_GLM_PREFILL_ATTN=wmma), 2 tensor cores with O in registers (58 KB: Turing, sm_75 - its
@@ -2698,7 +2702,7 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
                      : tc_ok[dev] == 3          ? "tensor cores (mma.sync, 32 heads a block)"
                                                 : "tensor cores");
     }
-    if (tc_ok[dev] > 0 && !f32_only) {
+    if (tc_ok[dev] > 0 && !f32_only && n_head % MB_HG == 0) {   // (Maya-P100 TP step 6a: whole groups only)
         // Volta: the two-pass kernel, 32 heads a block, unless MAYA_GLM_PREFILL_ATTN=tc (the 16-head one).  V100,
         // Maya-S24, 27K prompts: dsa_attn 22.5 / 23.2 -> 12.2 / 12.5 s, the prompt's GPU time 78.5 / 82.1 -> 70.5 /
         // 72.3 s; rel L2 against the F32 kernel 4.4-5.2e-5 (the 16-head one's)

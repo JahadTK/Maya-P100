@@ -630,7 +630,7 @@ bool Glm5Model::decode_mtp(maya::kernels::SamplerParams& sp, int64_t max_new, co
         return w > 0 ? 1.0 - 1.0 / (double) w : 1.0;
     }();
     int64_t n_out = 0, n_full = 0, n_drafting = 0;
-    const bool chain = F->mtp_emb != nullptr && mtp_chain_wanted();
+    const bool chain = F->mtp_emb != nullptr && mtp_chain_wanted() && !tp_on();   // (Maya-P100: no chain under TP)
     // glm-dsa L1-4: the NextN block reads its hidden-state input from the sequence's carrier (B15.3), which the trunk's
     // head notes; a round's later draft steps and the round after a window note it themselves
     const bool dsa_chain = g.arch == GlmArch::GlmDsa;
@@ -688,6 +688,13 @@ bool Glm5Model::decode_mtp(maya::kernels::SamplerParams& sp, int64_t max_new, co
                 int32_t tok = y;
                 for (int i = 0; i < n; ++i) {
                     if (i > 0 && dsa_chain) mtp_carry_note(p0 - 1 + i, F->head_x, F->cs);   // (glm-dsa L1-4, above)
+                    if (i > 0 && dsa_chain)   // (Maya-P100 TP step 2d) every TP member's own carrier
+                        for (auto& pm : tp_peers_)
+                            if (pm->mtp_il_ >= 0) {
+                                cudaSetDevice(pm->dev_);
+                                pm->mtp_carry_note(p0 - 1 + i, pm->fast_->head_x, pm->fast_->cs);
+                            }
+                    cudaSetDevice(dev_);
                     if (!fast_mtp(p0 - 1 + i, tok, err, i, sub) ||
                         !glmfast::wait_event(F->ev_mtp, "glm mtp draft", err) || !F->route_ok(err)) {
                         ok = false;
@@ -737,6 +744,17 @@ bool Glm5Model::decode_mtp(maya::kernels::SamplerParams& sp, int64_t max_new, co
                 break;
             }
             const auto t2 = std::chrono::steady_clock::now();
+            {   // (Maya-P100 debug: MAYA_GLM_MTP_DTRACE)
+                static int dtrace = [] { const char* e = getenv("MAYA_GLM_MTP_DTRACE"); return e ? std::atoi(e) : 0; }();
+                if (dtrace > 0) {
+                    --dtrace;
+                    std::fprintf(stderr, "glm dtrace: p0 %lld y %d drafts", (long long) p0, win[0]);
+                    for (int t = 1; t < T; ++t) std::fprintf(stderr, " %d", win[(size_t) t]);
+                    std::fprintf(stderr, " picks");
+                    for (int t = 0; t < T; ++t) std::fprintf(stderr, " %d", out[(size_t) t]);
+                    std::fprintf(stderr, "\n");
+                }
+            }
             ph[0] += std::chrono::duration<double, std::milli>(t1 - t0).count();
             ph[1] += std::chrono::duration<double, std::milli>(t2 - t1).count();
             // ---- 3. accept: row t's pick is the truth for p0 + t + 1; draft t + 1 stands while they match
@@ -769,11 +787,30 @@ bool Glm5Model::decode_mtp(maya::kernels::SamplerParams& sp, int64_t max_new, co
                 ok = false;
                 break;
             }
+            for (auto& pm : tp_peers_) {   // (Maya-P100) every TP member's cache rows and draft carrier, from its rows
+                if (pm->mtp_il_ < 0) continue;
+                const float* prx = pm->fast_->win.head_x;
+                if (keep > 1 && !pm->mtp_cache_rows(p0, keep - 1, prx, win.data() + 1, err, true)) {
+                    ok = false;
+                    break;
+                }
+                cudaSetDevice(pm->dev_);
+                cudaMemcpyAsync(pm->fast_->head_x, prx + (size_t) (keep - 1) * E, (size_t) E * sizeof(float),
+                                cudaMemcpyDeviceToDevice, pm->fast_->cs);
+            }
+            if (!ok) break;
             cudaSetDevice(dev_);
             cudaMemcpyAsync(F->head_x, rows_hx + (size_t) (keep - 1) * E, (size_t) E * sizeof(float),
                             cudaMemcpyDeviceToDevice, F->cs);
             mtp_hx_pos_ = p0 + keep - 1;
             if (dsa_chain) mtp_carry_note(mtp_hx_pos_, F->head_x, F->cs);   // glm-dsa L1-4: the next draft's carrier
+            if (dsa_chain)   // (Maya-P100 TP step 2d) every TP member's own carrier (its head_x row copied above)
+                for (auto& pm : tp_peers_)
+                    if (pm->mtp_il_ >= 0) {
+                        cudaSetDevice(pm->dev_);
+                        pm->mtp_carry_note(mtp_hx_pos_, pm->fast_->head_x, pm->fast_->cs);
+                    }
+            cudaSetDevice(dev_);
             ph[2] += ms_since(t2);
             ++n_ph;
         }

@@ -655,7 +655,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
     const Glm5Geometry& g = g_;
     cudaStream_t s = F->cs;
     const auto& Ly = F->L[(size_t) il];
-    const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared;
+    const int E = g.n_embd, FFs = Ly.ff * g.n_shared;   // (Maya-P100 TP step 2c: a TP member's slice widths)
     static const bool prof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
     if (part != 2) {
         gf::MvJob j[3];
@@ -693,7 +693,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         a.lay = Ly.xl;
         a.k = g.n_exp_used;
         a.n_embd = E;
-        a.n_ff = g.n_ff_exp;
+        a.n_ff = Ly.ff;
         a.limit = g.swiglu_exp;
         return a;
     };
@@ -795,7 +795,8 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                           W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
                           nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
                           scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
-                          g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
+                          g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp,   // glm-dsa L1-4 (B5.1)
+                          tp_on() ? 32 : 8);   // (Maya-P100 TP step 2g)
             ++F->expected;
             // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
             // (only after the start's warm check: MAYA_GLM_WARM=0 fills the RAM tier on demand, and an expert still on
@@ -836,7 +837,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             mm.mt_dedup = once_env ? 1 : 0;
             const size_t hq_t = 8 * ((size_t) g.n_ff_exp / 32) * q8;
             const bool sh = Ly.sh_down.q != nullptr;
-            if (!gf::moe_experts_multi(Ly.gu_type, Ly.d_type, mm, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp,
+            if (!gf::moe_experts_multi(Ly.gu_type, Ly.d_type, mm, g.n_exp_used, E, Ly.ff, g.swiglu_exp,
                                        Ly.down_off, (const uint8_t*) W.xq + (size_t) t0 * W.xq_s,
                                        (uint8_t*) W.whq + (size_t) t0 * hq_t, Ly.sh_down.q, Ly.sh_down.type,
                                        sh ? (const uint8_t*) W.sh_hq + (size_t) t0 * W.sh_hq_s : nullptr, FFs,
@@ -846,10 +847,10 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     const gf::MoeDev mt = tok_dev(t);
                     uint8_t* hq = (uint8_t*) W.whq + (size_t) t * hq_t;
                     float* so = sh ? W.sh_out + (size_t) t * E : nullptr;
-                    gf::moe_gate_up(Ly.gu_type, mt, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp,
+                    gf::moe_gate_up(Ly.gu_type, mt, g.n_exp_used, E, Ly.ff, g.swiglu_exp,
                                     (const uint8_t*) W.xq + (size_t) t * W.xq_s, hq, Ly.sh_down.q, Ly.sh_down.type,
                                     sh ? (const uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s : nullptr, FFs, so, s);
-                    gf::moe_down(Ly.d_type, mt, g.n_exp_used, E, g.n_ff_exp, Ly.down_off, hq, so,
+                    gf::moe_down(Ly.d_type, mt, g.n_exp_used, E, Ly.ff, Ly.down_off, hq, so,
                                  W.ffn + (size_t) t * E, s);
                 }
             }
@@ -904,7 +905,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             xa.T = T;
             xa.k = g.n_exp_used;
             xa.n_embd = E;
-            xa.n_ff = g.n_ff_exp;
+            xa.n_ff = Ly.ff;
             xa.limit = g.swiglu_exp;
             if (!x3::win_experts(xa, s)) {
                 err = "glm window: the batched EXL3 experts";
@@ -938,7 +939,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             mw.T = T;
             mw.k = g.n_exp_used;
             mw.n_embd = E;
-            mw.n_ff = g.n_ff_exp;
+            mw.n_ff = Ly.ff;
             mw.limit = g.swiglu_exp;
             mw.down_off = Ly.down_off;
             if (!gf::moe_win_experts(Ly.gu_type, Ly.d_type, mw, s)) {
@@ -980,9 +981,9 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             x3::moe_gate_up(xa, x, nullptr, s);
             x3::moe_down(xa, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, ffn, s);
         } else {
-            gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp, xq, F->hq, Ly.sh_down.q,
+            gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, E, Ly.ff, g.swiglu_exp, xq, F->hq, Ly.sh_down.q,
                             Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
-            gf::moe_down(Ly.d_type, md, g.n_exp_used, E, g.n_ff_exp, Ly.down_off, F->hq,
+            gf::moe_down(Ly.d_type, md, g.n_exp_used, E, Ly.ff, Ly.down_off, F->hq,
                          Ly.sh_down.q != nullptr ? F->sh_out : nullptr, ffn, s);
         }
         if (lane) gf::moe_cpu_wait(md, E, ffn, s);
@@ -1023,6 +1024,11 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
     };
     const auto hc_rows = [&](int il, bool attn, int rc, int t0, int n) {
         const auto& Ly = F->L[(size_t) il];
+        // (Maya-P100) tensor parallel: the members' parts of the rows' mixer (or the previous layer's FFN), summed
+        if (tp_on()) {
+            if (!attn) tp_all_reduce_rows(W.mixer + (size_t) t0 * E, n, s);
+            else if (il != l0_) tp_all_reduce_rows(W.ffn + (size_t) t0 * E, n, s);
+        }
         // (--ablate: the window's rows are the bound conversation's - their writes lose the direction first)
         if (!attn) ablate(W.mixer + (size_t) t0 * E, n, s);
         else if (il != l0_) ablate(W.ffn + (size_t) t0 * E, n, s);
@@ -1116,16 +1122,16 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             const float* x0 = W.x + (size_t) t0 * E;
             gf::MvJob j[2];
             j[0] = {Ly.ffn_gate.q, xq0, x0, W.dg + (size_t) t0 * g.n_ff_dense, nullptr, 1.0f, Ly.ffn_gate.type, E,
-                    g.n_ff_dense};
+                    Ly.ffd};
             j[1] = {Ly.ffn_up.q, xq0, x0, W.du + (size_t) t0 * g.n_ff_dense, nullptr, 1.0f, Ly.ffn_up.type, E,
-                    g.n_ff_dense};
+                    Ly.ffd};
             for (auto& jj : j) cols(jj, n, (int64_t) W.xq_s, E, g.n_ff_dense);
             if (!gf::mv(j, 2, s)) { err = "glm window: dense ffn"; return false; }
             for (int t = t0; t < t0 + n; ++t)
                 gf::swiglu_q8(W.dg + (size_t) t * g.n_ff_dense, W.du + (size_t) t * g.n_ff_dense, g.swiglu_shexp,
-                              g.n_ff_dense, (uint8_t*) W.dhq + (size_t) t * W.dhq_s, s);
+                              Ly.ffd, (uint8_t*) W.dhq + (size_t) t * W.dhq_s, s);
             gf::MvJob dn = {Ly.ffn_down.q, (const uint8_t*) W.dhq + (size_t) t0 * W.dhq_s, nullptr, W.ffn + (size_t) t0 * E,
-                            nullptr, 1.0f, Ly.ffn_down.type, g.n_ff_dense, E};
+                            nullptr, 1.0f, Ly.ffn_down.type, Ly.ffd, E};
             cols(dn, n, (int64_t) W.dhq_s, 0, E);
             if (!gf::mv(&dn, 1, s)) { err = "glm window: dense ffn down"; return false; }
             mark("dense_ffn");
@@ -1149,7 +1155,8 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
         const char* v = getenv("MAYA_GLM_WIN_STAGGER_MIN_T");
         return v != nullptr ? std::max(2, std::atoi(v)) : 2;
     }();
-    const bool stagger = W.stagger_now && batch_env && T >= stag_min_t && !W.per_token && W.mplan_ptr != nullptr;
+    const bool stagger = W.stagger_now && batch_env && T >= stag_min_t && !W.per_token && W.mplan_ptr != nullptr &&
+                         !tp_on();   // (Maya-P100: under TP every layer half is one sum of all the rows)
     if (stagger) {
         const int ka = (T + 1) / 2, kb = T - ka;
         if (!pre(l0_, 0, ka, 1, 0) || !pre(l0_, ka, kb, 1, 1)) return false;
@@ -1165,6 +1172,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
     }
     // the last layer's write half: R (in the other buffer) = post x ffn + comb . R
     const int rc = rc_in[(size_t) (l1_ - l0_)];
+    if (tp_on()) tp_all_reduce_rows(W.ffn, T, s);   // (Maya-P100) the last layer's FFN parts, summed
     ablate(W.ffn, T, s);
     for (int t = 0; t < T; ++t)
         gf::hc_post(W.ffn + (size_t) t * E, W.R[rc] + (size_t) t * hcE, W.post + (size_t) t * 8,
@@ -1184,6 +1192,7 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         err = "glm window: needs the fast path and 1.." + std::to_string(kWinMax) + " tokens";
         return false;
     }
+    if (tp_on()) return window_tp(tokens, T, out, err, sp);   // (Maya-P100) tensor parallel: glm_tp.cu
     const Glm5Geometry& g = g_;
     const int E = g.n_embd;
     const size_t hcE = (size_t) g.hc * E;
@@ -2045,7 +2054,10 @@ void Glm5Model::win_prof_report() {
         W.h_setup = W.h_enqueue = W.h_wait = W.h_after = 0;
         W.h_n = 0;
     }
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    std::vector<Glm5Model*> chain;   // (Maya-P100 TP step 2f: the TP members too)
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) chain.push_back(m);
+    for (auto& pm : tp_peers_) chain.push_back(pm.get());
+    for (Glm5Model* m : chain) {
         if (m->fast_ == nullptr) continue;
         auto& W = m->fast_->win;
         if (W.n_prof > 0) {
@@ -2187,6 +2199,11 @@ bool Glm5Model::window_commit(int n_keep, std::string& err, bool wait) {
         if (n_keep < T && !crewed) m->win_commit_part(n_keep);
         m->pos_ = p0 + n_keep;
         m->fast_->win.T = 0;
+    }
+    for (auto& pm : tp_peers_) {   // (Maya-P100) tensor parallel: every member replays its own recurrent heads
+        if (n_keep < T) pm->win_commit_part(n_keep);
+        pm->pos_ = p0 + n_keep;
+        pm->fast_->win.T = 0;
     }
     cudaSetDevice(dev_);
     const cudaError_t e = cudaGetLastError();

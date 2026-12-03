@@ -1976,6 +1976,7 @@ if(MAYA_NATIVE_EXPERTS)
     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                              src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
                                              src/kernels/cpu/iq_avx512_one.cpp src/kernels/cpu/iq2v_rows.cpp
+                                             src/kernels/cpu/iq_avx512bw_one.cpp   # (Maya-P100 step 8a)
                                              src/kernels/cpu/iq3v_rows.cpp)
   else()
     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
@@ -2015,6 +2016,9 @@ if(MAYA_NATIVE_EXPERTS)
     # (AVX-512F/BW only: Skylake-SP Xeons have no VNNI, and this kernel does not need it)
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mf16c;-mfma")
+    # (Maya-P100 step 8a) the one-token IQ2_XXS rows without VBMI: AVX-512F/BW + BMI2 only
+    set_source_files_properties(src/kernels/cpu/iq_avx512bw_one.cpp PROPERTIES COMPILE_OPTIONS
+                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mbmi2;-mf16c;-mfma;-ffp-contract=off")
   endif()
   target_link_libraries(maya_kernels_cpu PUBLIC ggml-cpu ggml-base)
   target_compile_definitions(maya_kernels_cpu PUBLIC MAYA_NATIVE_EXPERTS=1)

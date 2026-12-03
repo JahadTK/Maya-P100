@@ -164,6 +164,16 @@ RowsFn pick_rows1(int type) {
         std::fprintf(stderr, "native experts: the AVX-512 one-token %s rows differ from ggml-cpu's dot in this build - "
                              "not used\n", ggml_type_name((ggml_type) type));
     }
+    if (iq512bw_one_supported(type)) {   // (Maya-P100 step 8a) Skylake-X: the rows without VBMI (MAYA_IQ512_BW=1)
+        init_once();
+        if (rows_match_ggml(iq512bw_one_rows, type, {1}, 306)) {
+            std::fprintf(stderr, "native experts: one-token %s rows in AVX-512BW (MAYA_IQ512_BW)\n",
+                         ggml_type_name((ggml_type) type));
+            return iq512bw_one_rows;
+        }
+        std::fprintf(stderr, "native experts: the AVX-512BW one-token %s rows differ from ggml-cpu's dot - "
+                             "not used\n", ggml_type_name((ggml_type) type));
+    }
     if (!iq256_rows1_supported(type)) return nullptr;
     init_once();
     if (!cpu_avx2_ok() || std::getenv("MAYA_NO_IQ256") != nullptr) return nullptr;
