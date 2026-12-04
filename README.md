@@ -22,6 +22,27 @@ each (temperature 0.7, 400-token answers), plus `./maya.sh --bench` medians for 
 | 4 conversations at once, total | 31.0 tok/s | one at a time for now | |
 | load (weights onto all cards) | | 259 s | |
 
+## Results on 2x Tesla P100
+
+![Maya-p100 against stock Project Maya + PR #952 on 2x Tesla P100](docs/images/p100-tp-2card.png)
+
+The two x16 cards of the same server, `./maya.sh --bench` (greedy 256-token answers; 512, 2K and 8K prompts), two
+rounds each:
+
+| | stock + PR #952 | Maya-p100 | |
+| --- | ---: | ---: | ---: |
+| decode, one conversation | 19.9 / 18.9 tok/s | 19.3 / 19.3 tok/s | even |
+| 512-token prompt | 85 / 86 tok/s | **145 / 145 tok/s** | +70% |
+| 2K-token prompt | 166 / 165 tok/s | **348 / 348 tok/s** | +110% |
+| 8K-token prompt | 201 / 202 tok/s | **372 / 370 tok/s** | +84% |
+| load | 220 / 219 s | 258 / 258 s | |
+
+Settings: `MAYA_GLM_TP=2 MAYA_GLM_NO_MTP=1 MAYA_GLM_CPU_LANE=4 MAYA_GLM_WIN_BATCH=0`, equal shares. Two cards read
+prompts faster than three here: the third card sits on a PCIe x8 link, and the prompt path's cards wait for the
+slowest one.
+
+## Several conversations
+
 Several conversations at once under tensor parallel is in progress. Until then the server answers one conversation
 at a time; stock Project Maya serves several at once.
 
