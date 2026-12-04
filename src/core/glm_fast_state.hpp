@@ -477,6 +477,20 @@ struct Glm5Model::FastState {
     bool unified_memory = false;   // set for integrated devices on Linux (HIP APUs, CUDA's GB10 / Grace); Windows keeps the discrete policy
     cudaStream_t cs = nullptr, copy = nullptr, ps = nullptr;   // ps: the prefetch side stream
     cudaEvent_t ev_hop = nullptr, ev_done = nullptr, ev_pred = nullptr, ev_pf = nullptr, ev_pf_prev = nullptr;
+    // (Maya-P100 TP step 10a) MAYA_GLM_TP_OVERLAP: the fetch's side stream, its events, the split plans [a 8 | b 8];
+    // MAYA_GLM_JOINT_STAT: each layer's miss mask (mapped)
+    cudaStream_t ov_s = nullptr;
+    cudaEvent_t ev_ov_r = nullptr, ev_ov_f = nullptr;
+    unsigned long long* ov_plan = nullptr;
+    bool ov_failed = false;
+    // (Maya-P100 TP step 12a) MAYA_GLM_TP_OVERLAP=2: the ring (64 entries, mapped), the done count (device), the copy stream
+    gf::CeReq* ce_ring_h = nullptr;
+    gf::CeReq* ce_ring_d = nullptr;
+    unsigned int* ce_done_d = nullptr;
+    cudaStream_t ce_cp = nullptr;
+    unsigned int ce_seq = 0;
+    unsigned int* jm_h = nullptr;
+    unsigned int* jm_d = nullptr;
     int max_pf = 0;   // MAYA_GLM_PREFETCH_N: measured a net LOSS on Mercury (the window between routes is shorter than one fetch)
     std::atomic<uint64_t> prefetches{0};
     unsigned long long* pf_buf[2] = {nullptr, nullptr};   // [src 8 | dst 8] per layer parity

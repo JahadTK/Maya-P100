@@ -1783,7 +1783,27 @@ bool Glm5Model::fast_setup(std::string& err) {
                     const int j = nsl[(size_t) il] - gf::kSpares;
                     return (j >= 0 && j < (int) sh.size()) ? sh[(size_t) j] : 0.0;
                 };
+                // (Maya-P100 TP step 11a) MAYA_GLM_TP_SLOT_CAP: at most this many slots in all, so every member plans the same
+                // (Maya-P100 TP step 11b) a comma list: one cap a member, by TP rank (0 or missing: as before)
+                const long slot_cap = [&] {
+                    const char* v = getenv("MAYA_GLM_TP_SLOT_CAP");
+                    if (v == nullptr) return 0L;
+                    const std::string sv(v);
+                    if (sv.find(',') == std::string::npos) return std::max(0L, std::atol(v));
+                    const int want = tp_on() ? tp_.rank : 0;
+                    size_t at = 0;
+                    for (int k = 0; k < want; ++k) {
+                        at = sv.find(',', at);
+                        if (at == std::string::npos) return 0L;
+                        ++at;
+                    }
+                    return std::max(0L, std::atol(sv.c_str() + at));
+                }();
+                long tot_sl = 0;
+                for (int il = l0_; il < lt_; ++il)
+                    if (F->L[(size_t) il].moe) tot_sl += nsl[(size_t) il];
                 for (;;) {
+                    if (slot_cap > 0 && tot_sl >= slot_cap) break;
                     int best = -1;
                     double bg = -1.0;
                     for (int il = l0_; il < lt_; ++il) {
@@ -1797,6 +1817,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                     }
                     if (best < 0) break;
                     ++nsl[(size_t) best];
+                    ++tot_sl;
                     used += slot_stride(best);
                 }
             }
@@ -6615,6 +6636,67 @@ void Glm5Model::fast_ahead_reader() {
     }
 }
 
+// (Maya-P100 TP step 12a) the copy-engine fetch's host side: one thread for every member - each member's ring entry seq in turn,
+// its copies queued on the member's copy stream, then the kernel that sets the member's done count
+namespace {
+struct CeMember {
+    int dev = 0;
+    gf::CeReq* ring = nullptr;
+    unsigned int* done = nullptr;
+    cudaStream_t cp = nullptr;
+    unsigned int next = 1;
+};
+struct CeServer {
+    CeMember m[8];
+    std::atomic<int> n{0};
+    std::mutex mu;
+    bool started = false;
+    void add(int dev, gf::CeReq* ring, unsigned int* done, cudaStream_t cp) {
+        std::lock_guard<std::mutex> lk(mu);
+        const int i = n.load(std::memory_order_relaxed);
+        if (i >= 8) return;
+        m[i].dev = dev, m[i].ring = ring, m[i].done = done, m[i].cp = cp, m[i].next = 1;
+        n.store(i + 1, std::memory_order_release);
+        if (!started) {
+            started = true;
+            std::thread([this] { run(); }).detach();
+        }
+    }
+    void run() {
+        int cur = -1;
+        long idle = 0;
+        for (;;) {
+            const int nm = n.load(std::memory_order_acquire);
+            bool any = false;
+            for (int i = 0; i < nm; ++i) {
+                CeMember& c = m[i];
+                gf::CeReq* r = c.ring + (c.next & 63u);
+                if (r->seq != c.next) continue;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (cur != c.dev) cudaSetDevice(cur = c.dev);
+                const unsigned int nn = r->n;
+                for (unsigned int j = 0; j < nn && j < 8u; ++j)
+                    cudaMemcpyAsync((void*) r->dst[j], (const void*) r->src[j], (size_t) r->bytes, cudaMemcpyDefault, c.cp);
+                gf::moe_ce_done(c.done, c.next, c.cp);
+                ++c.next;
+                any = true;
+            }
+            if (any) {
+                idle = 0;
+            } else if (++idle < 200000) {
+                glmfast::cpu_relax();
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    }
+};
+CeServer& ce_server() {
+    static CeServer* s = new CeServer();   // (never destroyed: its thread runs to the process's end)
+    return *s;
+}
+}  // namespace
+
 // ---------------------------------------------------------------- between tokens
 //
 // Every device idle, the service thread caught up: (1) RAM slots of promoted experts free up, disk reads of the
@@ -7593,7 +7675,76 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     // fetch as one launch (gf::moe_wait_fetch): a batched step makes these launches once a row and layer, mostly empty
     const bool skip_empty = rows && glmfast::skip_empty_on();
     const bool empty = F->all_resident || (skip_empty && F->layer_resident(il));
-    if (!empty && skip_empty) {
+    // (Maya-P100 TP step 10a) MAYA_GLM_TP_OVERLAP / MAYA_GLM_JOINT_STAT
+    static const bool ov_env = [] {
+        const char* v = getenv("MAYA_GLM_TP_OVERLAP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool ce_env = [] {   // (Maya-P100 TP step 12a) 2: the copy engine
+        const char* v = getenv("MAYA_GLM_TP_OVERLAP");
+        return v != nullptr && std::atoi(v) == 2;
+    }();
+    static const bool js_env = getenv("MAYA_GLM_JOINT_STAT") != nullptr;
+    if (js_env && tp_on() && !rows) {
+        if (F->jm_h == nullptr && cudaHostAlloc((void**) &F->jm_h, 256 * sizeof(unsigned int),
+                                                cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+            std::memset(F->jm_h, 0, 256 * sizeof(unsigned int));
+            if (cudaHostGetDevicePointer((void**) &F->jm_d, F->jm_h, 0) != cudaSuccess) F->jm_d = nullptr;
+        }
+        cudaGetLastError();
+        if (F->jm_d != nullptr && il < 256) gf::moe_miss_mask(md, F->jm_d + il, s);
+    }
+    bool ov = ov_env && tp_on() && !rows && !Ly.exl3 && !empty && !skip_empty && !pf && !F->ov_failed;
+    if (ov && F->ov_s == nullptr) {
+        if (cudaStreamCreateWithFlags(&F->ov_s, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&F->ev_ov_r, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&F->ev_ov_f, cudaEventDisableTiming) != cudaSuccess ||
+            cudaMalloc((void**) &F->ov_plan, 16 * sizeof(unsigned long long)) != cudaSuccess) {
+            cudaGetLastError();
+            F->ov_failed = true;
+            ov = false;
+            std::fprintf(stderr, "glm fast: CUDA%d MAYA_GLM_TP_OVERLAP: the side stream did not set up - off\n", dev_);
+        } else {
+            std::fprintf(stderr, "glm fast: CUDA%d the resident experts run beside the fetch (MAYA_GLM_TP_OVERLAP)\n", dev_);
+        }
+        if (ov && ce_env) {   // (Maya-P100 TP step 12a)
+            if (cudaHostAlloc((void**) &F->ce_ring_h, 64 * sizeof(gf::CeReq), cudaHostAllocMapped | cudaHostAllocPortable) !=
+                    cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &F->ce_ring_d, F->ce_ring_h, 0) != cudaSuccess ||
+                cudaMalloc((void**) &F->ce_done_d, 64) != cudaSuccess ||
+                cudaStreamCreateWithFlags(&F->ce_cp, cudaStreamNonBlocking) != cudaSuccess) {
+                cudaGetLastError();
+                F->ov_failed = true;
+                ov = false;
+                std::fprintf(stderr, "glm fast: CUDA%d MAYA_GLM_TP_OVERLAP=2: the ring did not set up - off\n", dev_);
+            } else {
+                std::memset((void*) F->ce_ring_h, 0, 64 * sizeof(gf::CeReq));
+                cudaMemset(F->ce_done_d, 0, 64);
+                cudaDeviceSynchronize();
+                ce_server().add(dev_, F->ce_ring_h, F->ce_done_d, F->ce_cp);
+                std::fprintf(stderr, "glm fast: CUDA%d the misses on the copy engine (MAYA_GLM_TP_OVERLAP=2)\n", dev_);
+            }
+        }
+    }
+    const bool ce = ov && ce_env && F->ce_ring_d != nullptr;   // (Maya-P100 TP step 12a)
+    const unsigned int ce_seq = ce ? ++F->ce_seq : 0u;
+    if (ce) {   // (Maya-P100 TP step 12a) on the compute stream: the split, a disk answer's wait (rare), the request
+        gf::moe_split_plan(md, F->ov_plan, F->ov_plan + 8, s);
+        gf::moe_wait(md, g.n_embd, s);
+        gf::moe_ce_request(md, g.n_exp_used, Ly.blob, F->ce_ring_d + (ce_seq & 63u), ce_seq, s);
+    } else if (ov) {
+        gf::moe_split_plan(md, F->ov_plan, F->ov_plan + 8, s);
+        cudaEventRecord(F->ev_ov_r, s);
+        cudaStreamWaitEvent(F->ov_s, F->ev_ov_r, 0);
+        gf::moe_wait(md, g.n_embd, F->ov_s);
+        static const int ov_blocks = [] {   // (Maya-P100 TP step 10b)
+            const char* v = getenv("MAYA_GLM_OV_FETCH_BLOCKS");
+            return v != nullptr ? std::max(1, std::atoi(v)) : 0;
+        }();
+        if (ov_blocks > 0) gf::moe_fetch_blocks(md, g.n_exp_used, Ly.blob, ov_blocks, F->ov_s);
+        else gf::moe_fetch(md, g.n_exp_used, Ly.blob, F->ov_s);
+        cudaEventRecord(F->ev_ov_f, F->ov_s);
+    } else if (!empty && skip_empty) {
         gf::moe_wait_fetch(md, g.n_embd, g.n_exp_used, Ly.blob, s);
     } else if (!empty) {
         gf::moe_wait(md, g.n_embd, s);
@@ -7639,9 +7790,24 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
         err = "glm fast: shared expert down";
         return false;
     }
+    if (ov) {   // (Maya-P100 TP step 10a) the resident entries (and the shared down) now, the fetched ones once they land
+        gf::MoeDev ma = md, mb = md;
+        ma.plan_ptr = F->ov_plan;
+        mb.plan_ptr = F->ov_plan + 8;
+        gf::moe_gate_up(Ly.gu_type, ma, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
+                        sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
+        if (F->prof_on) F->mark("moe_gate_up");
+        if (ce) gf::moe_ce_await(F->ce_done_d, ce_seq, s);   // (Maya-P100 TP step 12a)
+        else cudaStreamWaitEvent(s, F->ev_ov_f, 0);
+        if (F->prof_on) F->mark("moe_fetch");
+        gf::moe_gate_up(Ly.gu_type, mb, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq, nullptr,
+                        Ly.sh_down.type, F->sh_hq, FFs, nullptr, s);
+        if (F->prof_on) F->mark("moe_gate_up_late");
+    } else {
     gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
                     sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
     if (F->prof_on) F->mark("moe_gate_up");
+    }
     gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
                  Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
     if (F->prof_on) F->mark("moe_down");

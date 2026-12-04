@@ -7540,6 +7540,101 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
     launch_check("moe_fetch");
 }
 
+// (Maya-P100 TP step 10a) entry i to a when it is in VRAM already (no fetch source), else to b; a route with a disk miss
+// (its slots filled after the host's answer) all to b
+__global__ void moe_split_plan_kernel(MoeDev d, unsigned long long* a, unsigned long long* b) {
+    const int i = threadIdx.x;
+    if (i >= 8) return;
+    const bool disk = d.wait_seq != nullptr && *(volatile const unsigned int*) d.wait_seq != 0u;
+    const unsigned long long p = d.plan_ptr[i];
+    const bool later = disk || d.fetch_src[i] != 0ull;
+    a[i] = later ? 0ull : p;
+    b[i] = later ? p : 0ull;
+}
+void moe_split_plan(const MoeDev& d, unsigned long long* a, unsigned long long* b, cudaStream_t s) {
+    moe_split_plan_kernel<<<1, 32, 0, s>>>(d, a, b);
+    launch_check("moe_split_plan");
+}
+__global__ void moe_miss_mask_kernel(MoeDev d, unsigned int* out) {
+    unsigned int m = 0u;
+    for (int i = 0; i < 8; ++i)
+        if (d.fetch_src[i] != 0ull || d.plan_ptr[i] == 0ull) m |= 1u << i;
+    *(volatile unsigned int*) out = 0x100u | m;
+}
+void moe_miss_mask(const MoeDev& d, unsigned int* out, cudaStream_t s) {
+    moe_miss_mask_kernel<<<1, 1, 0, s>>>(d, out);
+    launch_check("moe_miss_mask");
+}
+
+// (Maya-P100 TP step 10b) moe_fetch on a given number of blocks
+void moe_fetch_blocks(const MoeDev& d, int k, size_t blob_bytes, int blocks, cudaStream_t s) {
+    moe_fetch_kernel<<<blocks, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
+    launch_check("moe_fetch_blocks");
+}
+
+// (Maya-P100 TP step 12a) one block: the route's misses to the ring entry, or - a streamed disk answer (rare) - the copy here
+__global__ void __launch_bounds__(256) moe_ce_request_kernel(MoeDev d, int k, size_t n16, CeReq* r, unsigned int seq) {
+    __shared__ unsigned int s_sm;
+    if (threadIdx.x == 0) s_sm = moe_stream_mask(d);
+    __syncthreads();
+    if (s_sm != 0u) {
+        for (int i = 0; i < k; ++i) {
+            const unsigned long long src = d.fetch_src[i];
+            if (src == 0ull) continue;
+            if ((s_sm >> i) & 1u) {
+                moe_stream_copy(d, i, (const uint8_t*) src, (uint8_t*) d.plan_ptr[i]);
+                continue;
+            }
+            const uint4* sp = (const uint4*) src;
+            uint4* t = (uint4*) d.plan_ptr[i];
+            for (size_t j = threadIdx.x; j < n16; j += blockDim.x) t[j] = sp[j];
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            r->n = 0u;
+            __threadfence_system();
+            r->seq = seq;
+        }
+        return;
+    }
+    if (threadIdx.x == 0) {
+        unsigned int n = 0u;
+        for (int i = 0; i < k; ++i) {
+            const unsigned long long src = d.fetch_src[i];
+            if (src == 0ull) continue;
+            r->src[n] = src;
+            r->dst[n] = d.plan_ptr[i];
+            ++n;
+        }
+        r->n = n;
+        r->bytes = (unsigned long long) n16 * 16ull;
+        __threadfence_system();
+        r->seq = seq;
+    }
+}
+__global__ void moe_ce_done_kernel(unsigned int* done, unsigned int seq) {
+    __threadfence();
+    *(volatile unsigned int*) done = seq;
+}
+__global__ void moe_ce_await_kernel(const unsigned int* done, unsigned int seq) {
+    if (threadIdx.x != 0) return;
+    const long long t0 = clock64();
+    while ((int) (*(const volatile unsigned int*) done - seq) < 0)
+        if (clock64() - t0 > (1ll << 37)) break;
+    __threadfence();
+}
+void moe_ce_request(const MoeDev& d, int k, size_t blob_bytes, CeReq* entry, unsigned int seq, cudaStream_t s) {
+    moe_ce_request_kernel<<<1, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16, entry, seq);
+    launch_check("moe_ce_request");
+}
+void moe_ce_done(unsigned int* done, unsigned int seq, cudaStream_t s) {
+    moe_ce_done_kernel<<<1, 1, 0, s>>>(done, seq);
+}
+void moe_ce_await(const unsigned int* done, unsigned int seq, cudaStream_t s) {
+    moe_ce_await_kernel<<<1, 32, 0, s>>>(done, seq);
+    launch_check("moe_ce_await");
+}
+
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s) {
     static int sms = 0;
     if (sms == 0) {

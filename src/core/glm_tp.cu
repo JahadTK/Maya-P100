@@ -698,6 +698,45 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
     cudaError_t done;
     while ((done = cudaEventQuery(FT->ev_done)) == cudaErrorNotReady) std::this_thread::yield();
     if (!glmfast::cuda_ok(done, "glm tp token completion", err)) return false;
+    {   // (Maya-P100 TP step 10a) MAYA_GLM_JOINT_STAT: every member's own VRAM hits and the joint ones (all members)
+        static const bool js = getenv("MAYA_GLM_JOINT_STAT") != nullptr;
+        static uint64_t own[8] = {}, joint = 0, tot = 0, toks = 0, any1 = 0;
+        bool have = js && n <= 8;
+        for (int i = 0; have && i < n; ++i) have = M[(size_t) i]->fast_->jm_h != nullptr;
+        if (have) {
+            for (int il = l0_; il < l1_ && il < 256; ++il) {
+                unsigned int v[8], orm = 0u;
+                bool all = true;
+                for (int i = 0; i < n; ++i) {
+                    v[i] = ((volatile unsigned int*) M[(size_t) i]->fast_->jm_h)[il];
+                    all = all && (v[i] & 0x100u) != 0u;
+                }
+                if (!all) continue;
+                unsigned int andm = 0xFFu;
+                for (int i = 0; i < n; ++i) {
+                    own[i] += 8u - (unsigned) __builtin_popcount(v[i] & 0xFFu);
+                    orm |= v[i] & 0xFFu;
+                    andm &= v[i] & 0xFFu;
+                    ((volatile unsigned int*) M[(size_t) i]->fast_->jm_h)[il] = 0u;
+                }
+                joint += 8u - (unsigned) __builtin_popcount(orm);
+                any1 += 8u - (unsigned) __builtin_popcount(andm);
+                tot += 8u;
+            }
+            if (++toks % 256 == 0 && tot > 0) {
+                std::string o;
+                for (int i = 0; i < n; ++i) {
+                    char b[32];
+                    std::snprintf(b, sizeof b, "%s%.1f", i ? " / " : "", 100.0 * (double) own[i] / (double) tot);
+                    o += b;
+                }
+                std::fprintf(stderr, "glm tp joint: %llu tokens - VRAM hits a member %s%%, on every member %.1f%%, on "
+                                     "any member %.1f%% (%llu routed entries)\n", (unsigned long long) toks, o.c_str(),
+                             100.0 * (double) joint / (double) tot, 100.0 * (double) any1 / (double) tot,
+                             (unsigned long long) tot);
+            }
+        }
+    }
     for (Glm5Model* m : M) {
         cudaSetDevice(m->dev_);
         if (!m->fast_->route_ok(err)) return false;

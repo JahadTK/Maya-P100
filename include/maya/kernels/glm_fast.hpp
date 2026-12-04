@@ -490,6 +490,20 @@ void moe_pf_wait(const unsigned int* need, const unsigned int* flag, cudaStream_
 void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s);
 /// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
 void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
+// (Maya-P100 TP step 10a) the route's plan split into its resident entries (a) and its fetched ones (b); its miss mask
+void moe_split_plan(const MoeDev& d, unsigned long long* a, unsigned long long* b, cudaStream_t s);
+void moe_miss_mask(const MoeDev& d, unsigned int* out, cudaStream_t s);
+void moe_fetch_blocks(const MoeDev& d, int k, size_t blob_bytes, int blocks, cudaStream_t s);   // (Maya-P100 TP step 10b)
+// (Maya-P100 TP step 12a) the copy-engine fetch: a route's misses published to a host-mapped ring entry (seq last)
+struct CeReq {
+    unsigned long long src[8], dst[8];
+    unsigned long long bytes;
+    unsigned int n;
+    volatile unsigned int seq;
+};
+void moe_ce_request(const MoeDev& d, int k, size_t blob_bytes, CeReq* entry, unsigned int seq, cudaStream_t s);
+void moe_ce_done(unsigned int* done, unsigned int seq, cudaStream_t s);
+void moe_ce_await(const unsigned int* done, unsigned int seq, cudaStream_t s);
 /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no
 /// disk miss and nothing to fetch costs one near-empty launch instead of two.
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s);
