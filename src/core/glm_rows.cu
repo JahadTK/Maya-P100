@@ -344,6 +344,7 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
         h.w_scale = Ly.hc_attn_scale;
         h.w_base = Ly.hc_attn_base;
         h.norm_w = Ly.attn_norm;
+        if (il != l0_ && tp_on()) tp_all_reduce_rows(S->ffn, n, s);   // (Maya-P100 TP step 13a) the members' FFN parts
         if (il != l0_) ablate_runs(S->ffn, abl_seqs, n, s);
         for (int i = 0; i < n; ++i) {
             hc_row(i, il == l0_ ? nullptr : rows(S->ffn, E, i));
@@ -433,6 +434,7 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
         h.w_scale = Ly.hc_ffn_scale;
         h.w_base = Ly.hc_ffn_base;
         h.norm_w = Ly.ffn_norm;
+        if (tp_on()) tp_all_reduce_rows(S->mixer, n, s);   // (Maya-P100 TP step 13a) the members' mixer parts
         ablate_runs(S->mixer, abl_seqs, n, s);
         for (int i = 0; i < n; ++i) {
             hc_row(i, rows(S->mixer, E, i));
@@ -442,13 +444,14 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
 
         if (!Ly.moe) {
             gf::MvJob j[2];
-            j[0] = {Ly.ffn_gate.q, S->xq, S->x, S->dg, nullptr, 1.0f, Ly.ffn_gate.type, E, g.n_ff_dense};
-            j[1] = {Ly.ffn_up.q, S->xq, S->x, S->du, nullptr, 1.0f, Ly.ffn_up.type, E, g.n_ff_dense};
+            const int FD = tp_on() ? Ly.ffd : g.n_ff_dense;   // (Maya-P100 TP step 13a) a member's slice
+            j[0] = {Ly.ffn_gate.q, S->xq, S->x, S->dg, nullptr, 1.0f, Ly.ffn_gate.type, E, FD};
+            j[1] = {Ly.ffn_up.q, S->xq, S->x, S->du, nullptr, 1.0f, Ly.ffn_up.type, E, FD};
             if (!mv(j, 2, "dense ffn")) return false;
             for (int i = 0; i < n; ++i)
-                gf::swiglu_q8(rows(S->dg, g.n_ff_dense, i), rows(S->du, g.n_ff_dense, i), g.swiglu_shexp,
-                              g.n_ff_dense, rows_q(S->dhq, g.n_ff_dense, i), s);
-            gf::MvJob dn = {Ly.ffn_down.q, S->dhq, nullptr, S->ffn, nullptr, 1.0f, Ly.ffn_down.type, g.n_ff_dense,
+                gf::swiglu_q8(rows(S->dg, FD, i), rows(S->du, FD, i), g.swiglu_shexp,
+                              FD, rows_q(S->dhq, FD, i), s);
+            gf::MvJob dn = {Ly.ffn_down.q, S->dhq, nullptr, S->ffn, nullptr, 1.0f, Ly.ffn_down.type, FD,
                             E};
             if (!mv(&dn, 1, "dense ffn down")) return false;
         } else {
@@ -456,6 +459,7 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
         }
     }
     // the last layer's write half, per row; the residual back at the arena's start (the token path's convention)
+    if (tp_on()) tp_all_reduce_rows(S->ffn, n, s);   // (Maya-P100 TP step 13a) the last layer's FFN parts
     ablate_runs(S->ffn, abl_seqs, n, s);
     for (int i = 0; i < n; ++i) {
         gf::hc_post(rows(S->ffn, E, i), rw[i].Rc, rows(S->post, 8, i), rows(S->comb, 16, i), E, rw[i].Ro, s);
@@ -647,7 +651,8 @@ bool Glm5Model::rows_moe(int il, RowSeq* rw, int n, std::string& err) {
     FastState* F = fast_;
     RowsState* S = rows_;
     const Glm5Geometry& g = g_;
-    const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared;
+    const auto& Ly = F->L[(size_t) il];
+    const int E = g.n_embd, FFs = (tp_on() ? Ly.ff : g.n_ff_exp) * g.n_shared;   // (Maya-P100 TP step 13a) a member's slice
     (void) FFs;
     cudaStream_t s = F->cs;
     auto& rows = row_at;
@@ -657,7 +662,6 @@ bool Glm5Model::rows_moe(int il, RowSeq* rw, int n, std::string& err) {
         err = std::string("glm rows: ") + what;
         return false;
     };
-    const auto& Ly = F->L[(size_t) il];
     (void) rw;
     const float* no_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
     bool pf_pending = false;   // (no prefetch in a batched step)
@@ -699,7 +703,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
     auto& W = F->win;
     const Glm5Geometry& g = g_;
     const auto& Ly = F->L[(size_t) il];
-    const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared, K = g.n_exp_used;
+    const int E = g.n_embd, FFs = Ly.ff * g.n_shared, K = g.n_exp_used;   // (Maya-P100 TP step 13b: the layer's width)
     if (n < 2) return false;
     const bool wide = n > F->rows_group && n <= F->rows_scr_rows && F->all_in_vram;   // (MAYA_GLM_MULTI_MTP)
     if ((n > F->rows_group && !wide) || F->rows_scr == nullptr || W.mplan_ptr == nullptr || W.tmax < n ||
@@ -771,7 +775,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
     mw.T = n;
     mw.k = K;
     mw.n_embd = E;
-    mw.n_ff = g.n_ff_exp;
+    mw.n_ff = Ly.ff;
     mw.limit = g.swiglu_exp;
     if (Ly.exl3) {
         gf::moe_win_group(mw, s, rows_small_on());
@@ -795,7 +799,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         xa.T = n;
         xa.k = K;
         xa.n_embd = E;
-        xa.n_ff = g.n_ff_exp;
+        xa.n_ff = Ly.ff;
         xa.limit = g.swiglu_exp;
         if (!x3::win_experts(xa, s)) {
             err = "glm rows: the grouped EXL3 experts";
@@ -868,6 +872,7 @@ bool Glm5Model::rows_head(const RowSeq* rw, const maya::kernels::SamplerParams* 
 
 bool Glm5Model::multi_rows(const int* seqs, const int32_t* tokens, const maya::kernels::SamplerParams* sps, int n,
                            int* tokens_out, std::string& err) {
+    if (tp_on() && rows_ok()) return multi_rows_tp(seqs, tokens, sps, n, tokens_out, err);   // (Maya-P100 TP step 13a)
     if (!rows_ok() || n_parts_ != 1 || seq_.empty() || n < 1 || n > rows_max()) {
         err = "glm rows: not available here (one GPU, several sequences, 1.." + std::to_string(rows_max()) + " rows)";
         return false;

@@ -11,6 +11,7 @@
 // head.  This version: GLM-5.3-Flash GGUF packs, every expert slice in VRAM, the token path only (prompts too).
 #include "glm_fast_state.hpp"
 #include "glm_residual.hpp"
+#include "glm_rows_state.hpp"   // (Maya-P100 TP step 13a: RowSeq, RowsState)
 #include "maya/core/glm_model.hpp"
 #include "maya/kernels/glm_fast.hpp"
 
@@ -571,9 +572,130 @@ bool Glm5Model::load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const
         }
     }
     if (!tp_warm_all(err)) return false;   // (Maya-P100 TP step 5a)
+    // (Maya-P100 TP step 13a) the state walks' chain: member 0 -> 1 -> ... -> n - 1
+    for (int m = 0; m + 1 < n; ++m) (m == 0 ? this : tp_peers_[(size_t) m - 1].get())->tp_next_ = tp_peers_[(size_t) m].get();
     std::fprintf(stderr, "glm tp: %d members loaded in %.0f s (CUDA%d", n, now_s() - t0, devs[0]);
     for (int m = 1; m < n; ++m) std::fprintf(stderr, ", CUDA%d", devs[(size_t) m]);
     std::fprintf(stderr, ") - host all-reduce, the token path for prompts, no drafting yet\n");
+    return true;
+}
+
+// ---------------------------------------------------------------- several conversations (Maya-P100 TP step 13a)
+// MAYA_GLM_TP_ROWS=0: the row path stays refused under TP.  Ready when this is member 0 and every member holds row
+// state and the same number of sequences.
+bool Glm5Model::tp_rows_ready() const {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_TP_ROWS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!on || !tp_.head || tpg_ == nullptr || tp_peers_.empty() || seq_.empty()) return false;
+    for (const auto& m : tp_peers_)
+        if (m->rows_ == nullptr || m->fast_ == nullptr || m->seq_.size() != seq_.size()) return false;
+    return true;
+}
+
+// The batched step of several conversations under TP: every member binds the rows' sequences (each holds its own
+// share of every sequence), embeds the rows, runs its rows pass - its heads, its FFN slices, its CPU lane - with the
+// two sums of each layer over the n rows on the host reduce, and member 0 the head and the picks.  The sums come back
+// the same on every member (the host adds the parts in member order), so the routes do too.
+bool Glm5Model::multi_rows_tp(const int* seqs, const int32_t* tokens, const maya::kernels::SamplerParams* sps, int n,
+                              int* tokens_out, std::string& err) {
+    GlmTpGroup* G = tpg_;
+    if (G == nullptr || G->broken) {
+        err = "glm tp: the group failed earlier - restart the engine";
+        return false;
+    }
+    if (n < 1 || n > rows_max() || n > (int) kWinMax) {
+        err = "glm tp rows: 1.." + std::to_string(std::min(rows_max(), (int) kWinMax)) + " rows";
+        return false;
+    }
+    std::vector<Glm5Model*> M{this};
+    for (auto& m : tp_peers_) M.push_back(m.get());
+    const int nm = (int) M.size();
+    struct ProfOff {
+        std::vector<std::pair<FastState*, bool>> was;
+        ~ProfOff() {
+            for (auto& w : was) w.first->prof_on = w.second;
+        }
+    } prof_off;
+    for (Glm5Model* m : M) {
+        cudaSetDevice(m->dev_);
+        if (m->seq_[0].hop_h == nullptr && !m->seq_pipe_ready(err)) return false;   // (each sequence's pinned row)
+        if (!m->fast_boundary(err)) return false;
+        prof_off.was.push_back({m->fast_, m->fast_->prof_on});
+        m->fast_->prof_on = false;
+    }
+    std::vector<std::vector<RowSeq>> rw((size_t) nm, std::vector<RowSeq>((size_t) gf::kMaxMvNt));
+    for (int i = 0; i < nm; ++i)
+        if (!M[(size_t) i]->rows_bind(seqs, n, rw[(size_t) i].data(), err)) return false;
+    for (int i = 1; i < nm; ++i)
+        for (int r = 0; r < n; ++r)
+            if (rw[(size_t) i][(size_t) r].p != rw[0][(size_t) r].p) {
+                err = "glm tp rows: sequence " + std::to_string(seqs[r]) + " is at position " +
+                      std::to_string(rw[(size_t) i][(size_t) r].p) + " on member " + std::to_string(i) + ", " +
+                      std::to_string(rw[0][(size_t) r].p) + " on member 0";
+                return false;
+            }
+    std::vector<std::string> errs((size_t) nm);
+    G->fails.store(0);
+    G->start([&](int i) {
+        Glm5Model* m = M[(size_t) i];
+        cudaSetDevice(m->dev_);
+        RowSeq* r = rw[(size_t) i].data();
+        bool ok = m->rows_embed(r, tokens, n, errs[(size_t) i]) && m->rows_layers(r, n, errs[(size_t) i]);
+        if (ok && m->tp_.head) {
+            ok = m->rows_head(r, sps, n, errs[(size_t) i]);
+            if (ok) {
+                cudaMemcpyAsync(m->rows_->tok_h, m->rows_->tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost,
+                                m->fast_->cs);
+                cudaEventRecord(m->rows_->ev_done, m->fast_->cs);
+            }
+        }
+        if (!ok) G->fails.fetch_add(1);
+    });
+    bool ok = true;
+    const int n_ar = 2 * (l1_ - l0_);
+    for (int k = 0; k < n_ar && ok; ++k) ok = G->reduce(++G->seq, n);
+    G->wait();
+    for (int i = 0; i < nm; ++i)
+        if (!errs[(size_t) i].empty()) {
+            err = "glm tp rows: member " + std::to_string(i) + ": " + errs[(size_t) i];
+            G->broken = true;
+            return false;
+        }
+    if (!ok) {
+        err = "glm tp rows: a member's part did not come within a minute";
+        return false;
+    }
+    cudaSetDevice(dev_);
+    if (!glmfast::wait_event(rows_->ev_done, "glm tp rows step", err)) return false;
+    for (Glm5Model* m : M) {
+        cudaSetDevice(m->dev_);
+        cudaStreamSynchronize(m->fast_->cs);
+        if (!m->fast_->route_ok(err)) return false;
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("glm tp rows: CUDA") + std::to_string(m->dev_) + ": " + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    cudaSetDevice(dev_);
+    if (gf::launch_errors() > 0) {
+        err = "glm tp rows: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
+        return false;
+    }
+    for (int r = 0; r < n; ++r) tokens_out[r] = rows_->tok_h[r];
+    for (Glm5Model* m : M)
+        for (int r = 0; r < n; ++r) {
+            if (seqs[r] == m->cur_seq_) {
+                ++m->pos_;
+                m->last_tok_ = tokens_out[r];
+            } else {
+                SeqCtx& c = m->seq_[(size_t) seqs[r]];
+                ++c.pos;
+                c.last_tok = tokens_out[r];
+            }
+        }
     return true;
 }
 

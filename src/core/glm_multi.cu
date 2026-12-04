@@ -71,8 +71,8 @@ void Glm5Model::seq_bind(int s) {
     cur_seq_ = s;
 }
 
-void Glm5Model::seq_bind_all(int s) {
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) m->seq_bind(s);
+void Glm5Model::seq_bind_all(int s) {   // (Maya-P100 TP step 13a: every TP member too)
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) m->seq_bind(s);
 }
 
 // load_pack's state layout (fast path) for a context of ctx tokens: the residual pair, then the NextN block's DSA
