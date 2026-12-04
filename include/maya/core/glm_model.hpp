@@ -426,6 +426,13 @@ public:
                    const maya::kernels::SamplerParams* sp);          // (Maya-P100) the verify window under TP
     bool fast_token_tp(int32_t token, std::string& err);
     void tp_destroy();
+    // (Maya-P100 TP step 13a) several conversations under TP: the next member a state walk takes (the split chain, else
+    // the next TP member), whether every member holds row state, and the batched step over the members
+    Glm5Model* tp_next_ = nullptr;
+    Glm5Model* next_part() const { return split_next_ ? split_next_.get() : tp_next_; }
+    bool tp_rows_ready() const;
+    bool multi_rows_tp(const int* seqs, const int32_t* tokens, const maya::kernels::SamplerParams* sps, int n,
+                       int* tokens_out, std::string& err);
     // parallel split load: parts take the RAM budget in part order, then pin their RAM tiers in part order too
     // (wait_pin / pass_pin); CPU lane setup waits until all have loaded
     struct SplitLoad {
@@ -968,7 +975,8 @@ public:
     /// tokens_out[i]: sequence seqs[i]'s next token after tokens[i] (greedy, or sampled with sps[i]); every
     /// sequence's position advances by one.  n <= rows_max().
     bool rows_ok() const {
-        return rows_ != nullptr && n_parts_ == 1 && split_next_ == nullptr && fast_ != nullptr && !tp_on();
+        return rows_ != nullptr && n_parts_ == 1 && split_next_ == nullptr && fast_ != nullptr &&
+               (!tp_on() || tp_rows_ready());   // (Maya-P100 TP step 13a)
     }
     static int rows_max();
     /// MAYA_GLM_SPLIT_ROWS as the scheduler and the parts' setup both take it: 0 (off) .. rows_max()

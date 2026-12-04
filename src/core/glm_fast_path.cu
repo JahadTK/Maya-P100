@@ -9740,9 +9740,9 @@ void Glm5Model::snap_pool_copy(bool restore) {
     }
 }
 
-bool Glm5Model::snapshot_save() {
+bool Glm5Model::snapshot_save() {   // (Maya-P100 TP step 13a: these state walks take every TP member too)
     ckpt_join();   // (ckpt_save_snapshot may still be copying the snapshot this overwrites)
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) {
         if (m->fast_ == nullptr) return false;
         const Glm5Geometry& g = m->g_;
         const size_t run = (size_t) m->lay_.kda_run();   // glm-dsa B4.1
@@ -9775,9 +9775,9 @@ bool Glm5Model::snapshot_save() {
 }
 
 bool Glm5Model::snapshot_restore() {
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part())
         if (m->fast_ == nullptr || m->snap_pos_ < 0) return false;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) {
         const Glm5Geometry& g = m->g_;
         const size_t run = (size_t) m->lay_.kda_run();   // glm-dsa B4.1
         cudaSetDevice(m->dev_);
@@ -9826,7 +9826,7 @@ bool Glm5Model::ckpt_save_snapshot(int slot, std::string& err) {
         return false;
     }
     std::vector<Glm5Model*> ms;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) {
         if (m->fast_ == nullptr || m->snap_pos_ < 0 || m->snap_pos_ != snap_pos_ ||
             (m->snap_ == nullptr && m->snap_pool_ == nullptr)) {
             err = "checkpoint: no snapshot to copy";
@@ -9890,7 +9890,7 @@ bool Glm5Model::ckpt_save_snapshot(int slot, std::string& err) {
 
 bool Glm5Model::ckpt_positional() const {
     if (g_.arch != GlmArch::GlmDsa) return false;
-    for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (const Glm5Model* m = this; m != nullptr; m = m->next_part()) {
         if (m->fast_ == nullptr || m->lay_.open_rows() > 0) return false;
         for (int il = m->l0_; il < m->l1_; ++il)
             if (m->g_.is_recr(il)) return false;
@@ -9906,7 +9906,7 @@ bool Glm5Model::ckpt_save_at(int slot, int64_t at, std::string& err) {
         err = "checkpoint: no slot";
         return false;
     }
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part())
         if (m->fast_ == nullptr) {
             err = "checkpoint: needs the fast path";
             return false;
@@ -9915,7 +9915,7 @@ bool Glm5Model::ckpt_save_at(int slot, int64_t at, std::string& err) {
         err = "checkpoint: no state at position " + std::to_string(at) + " (now " + std::to_string(pos_) + ")";
         return false;
     }
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) {
         const Glm5Geometry& g = m->g_;
         const int64_t p = at >= 0 ? at : m->pos_;
         const size_t run = (size_t) g.d_inner() * g.kda_head_dim + (size_t) 3 * g.d_inner() * (g.d_conv - 1);
@@ -9956,13 +9956,13 @@ bool Glm5Model::ckpt_save_at(int slot, int64_t at, std::string& err) {
 
 bool Glm5Model::ckpt_restore(int slot, std::string& err) {
     ckpt_join();
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part())
         if (m->fast_ == nullptr || slot < 0 || (int) m->ckpt_pos_.size() <= slot || m->ckpt_pos_[(size_t) slot] < 0 ||
             m->ckpt_pos_[(size_t) slot] != ckpt_pos_[(size_t) slot]) {
             err = "checkpoint: slot " + std::to_string(slot) + " holds none";
             return false;
         }
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) {
         const Glm5Geometry& g = m->g_;
         const size_t run = (size_t) g.d_inner() * g.kda_head_dim + (size_t) 3 * g.d_inner() * (g.d_conv - 1);
         int n_rec = 0;
@@ -10060,7 +10060,7 @@ float* Glm5Model::slot_bounce() {
 
 uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
     std::vector<Glm5Model*> halves;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) {
         if (m->fast_ == nullptr || m->snap_pos_ < 0 || m->snap_pos_ != snap_pos_) {
             err = "no snapshot to save";
             return 0;
@@ -10155,7 +10155,7 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
     uint32_t nh = 0;
     int64_t n = 0;
     std::vector<Glm5Model*> halves;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) halves.push_back(m);
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) halves.push_back(m);
     GlmStateFingerprint fp{};   // glm-dsa B4.2: v2 is Flash's (no fingerprint), v3 must match this model's
     const bool v2 = get(&magic, 8) && magic == kGlmSlotMagicV2 && !lay_.glm_dsa();
     const bool v3 = !v2 && magic == kGlmSlotMagicV3 && get(fp.data(), sizeof(fp)) && fp == state_fp();   // glm-dsa B15.3
@@ -10251,7 +10251,7 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
 // and any allocation failure is caught (the caller falls back to the disk path).
 uint64_t Glm5Model::slot_save(std::vector<uint8_t>& data, std::string& err) {
     std::vector<Glm5Model*> halves;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) {
         if (m->fast_ == nullptr || m->snap_pos_ < 0 || m->snap_pos_ != snap_pos_) {
             err = "no snapshot to save";
             return 0;
@@ -10364,7 +10364,7 @@ bool Glm5Model::slot_load(const std::vector<uint8_t>& data, int64_t n_pos, std::
     uint32_t nh = 0;
     int64_t n = 0;
     std::vector<Glm5Model*> halves;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) halves.push_back(m);
+    for (Glm5Model* m = this; m != nullptr; m = m->next_part()) halves.push_back(m);
     if (!get(&magic, 8) || !get(&nh, 4) || !get(&n, 8) || magic != kSlotMagic || nh != halves.size() || n != n_pos ||
         n <= 0 || n > max_ctx_) {
         err = "not a slot of this model";
