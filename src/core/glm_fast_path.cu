@@ -1374,6 +1374,17 @@ bool Glm5Model::fast_setup(std::string& err) {
                              "%.0f MB of scratch slots and %.0f MB of route state\n", dev_, R, (double) extra / 1e6,
                              (double) (f0 > f1 ? f0 - f1 : 0) / 1e6);
             }
+        } else if (rows_ != nullptr && tp_on() && F->win.cpu_seq_w == nullptr && [] {
+                       const char* v = getenv("MAYA_GLM_TP_ROWS_DEFER");   // (Maya-P100 TP step 14e) the rows'
+                       return v != nullptr && std::atoi(v) != 0;           // own CPU-lane answer slots
+                   }()) {
+            size_t f0 = 0, f1 = 0, tot = 0;
+            cudaMemGetInfo(&f0, &tot);
+            if (!win_alloc(kWinMax, err)) return false;
+            cudaMemGetInfo(&f1, &tot);
+            F->win_bytes += f0 > f1 ? f0 - f1 : 0;
+            std::fprintf(stderr, "glm fast: CUDA%d the rows' CPU-lane answer slots (MAYA_GLM_TP_ROWS_DEFER): %.0f MB of "
+                                 "route state\n", dev_, (double) (f0 > f1 ? f0 - f1 : 0) / 1e6);
         }
         // a parallel split load: the parts pin their prompt paths, size their pools and plan their RAM tiers one at a
         // time, in part order - the first part's RAM measurement then sees none of the later parts' prompt staging, as
@@ -7652,7 +7663,7 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     md.pf_n = F->pf_n_buf[il & 1];
     // the CPU lane splits this layer's RAM-tier experts when the CPU has a dot product for its types
     const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
-    fast_moe_route(il, io, md, F->sh_hq, pred, n_ah, ah_bias, lane);
+    fast_moe_route(il, io, md, F->sh_hq, pred, n_ah, ah_bias, lane, row_win_, 0, 0);   // (14e: row_win_ 0 but for deferred rows)
     if (F->prof_on) F->mark("moe_route");
     ++F->expected;
     // the side stream copies the next layer's predicted experts while this layer computes.  MAYA_GLM_PREFETCH_AT:

@@ -692,6 +692,49 @@ bool Glm5Model::rows_moe(int il, RowSeq* rw, int n, std::string& err) {
     std::string gerr;
     const bool grouped = glmfast::group_experts_on() && rows_moe_grouped(il, n, gerr);
     if (!gerr.empty()) { err = gerr; return false; }
+    // (Maya-P100 TP step 14e) MAYA_GLM_TP_ROWS_DEFER=1: each row's CPU-lane answer is waited for after the NEXT row's
+    // fetch and device experts, not before them - the lane works on row i while the device does row i + 1.  Each row
+    // answers into its own slot (the verify window's: row 0 the lone one, row i > 0 slot i), and its answer is added
+    // to its own FFN row as the row-by-row path adds it (the same adds in the same order: the same bits).
+    static const bool defer_env = [] {
+        const char* v = getenv("MAYA_GLM_TP_ROWS_DEFER");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
+    const bool defer = defer_env && !grouped && n > 1 && n < 16 && F->md.cpu_seq != nullptr &&
+                       F->win.cpu_seq_w != nullptr && F->win.ans_d[n - 1] != nullptr;
+    if (defer) {
+        const gf::MoeDev md0 = F->md;
+        const auto row_md = [&](int i) {
+            gf::MoeDev m = md0;
+            if (i > 0) {
+                m.cpu_seq = F->win.cpu_seq_w + 16 * i;
+                m.cpu_ans = F->win.ans_d[i];
+            }
+            return m;
+        };
+        const bool empty = F->all_resident || (glmfast::skip_empty_on() && F->layer_resident(il));
+        const auto wait_row = [&](int i) {
+            if (lane && !empty) gf::moe_cpu_wait(row_md(i), E, rows(S->ffn, E, i), s);
+        };
+        moe_defer_wait_ = true;
+        bool ok = true;
+        for (int i = 0; i < n && ok; ++i) {
+            const MoeIo io = {rows(S->x, E, i), rows_q(S->xq, E, i), rows(S->rlog, g.n_expert, i),
+                              rows(S->sh_g, FFs, i), rows(S->sh_u, FFs, i), rows(S->ffn, E, i)};
+            F->md = row_md(i);
+            row_win_ = i;
+            ok = fast_moe_experts(il, io, false, 0, no_bias, pf_pending, err, true);
+            F->md = md0;
+            row_win_ = 0;
+            if (ok && i > 0) wait_row(i - 1);
+        }
+        moe_defer_wait_ = false;
+        if (!ok) return false;
+        wait_row(n - 1);
+        if (F->prof_on) F->mark("moe_cpu_wait");
+        return true;
+    }
     for (int i = 0; !grouped && i < n; ++i) {
         const MoeIo io = {rows(S->x, E, i), rows_q(S->xq, E, i), rows(S->rlog, g.n_expert, i),
                           rows(S->sh_g, FFs, i), rows(S->sh_u, FFs, i), rows(S->ffn, E, i)};
