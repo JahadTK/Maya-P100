@@ -544,6 +544,20 @@ bool Glm5Model::load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const
     if (!glm_pack_geometry_full(pack_dir, g_, err)) return false;
     std::vector<TpSlice> plan;
     if (!tp_plan(pack_dir, n, plan, err)) return false;
+    // (Maya-P100 TP step 14g) MAYA_GLM_TP_PLAN_ONLY=1: print the members' cut (heads, FFN units, expert bytes) and stop
+    // before any member loads - a dry check of a TP=N plan, also for more GPUs than this machine has (MAYA_GLM_DEVS
+    // may name a device twice for it)
+    if (const char* po = getenv("MAYA_GLM_TP_PLAN_ONLY"); po != nullptr && std::atoi(po) != 0) {
+        for (int m = 0; m < n; ++m) {
+            const TpSlice& s = plan[(size_t) m];
+            int64_t ffn = 0;
+            for (size_t il = 0; il < s.f0.size(); ++il) ffn += s.f1[il] - s.f0[il];
+            std::fprintf(stderr, "glm tp plan: member %d of %d - heads [%d,%d), FFN width %lld over %zu layers%s\n", m,
+                         n, s.h0, s.h1, (long long) ffn, s.f0.size(), s.head ? ", the output head" : "");
+        }
+        err = "glm tp: MAYA_GLM_TP_PLAN_ONLY - the plan above, nothing loaded";
+        return false;
+    }
     auto* G = new GlmTpGroup();
     if (!G->init(n, (size_t) g_.n_embd, err)) {
         G->destroy();
