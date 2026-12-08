@@ -1002,6 +1002,7 @@ struct Glm5Model::FastState {
     double cpu_c_ms = 0.0, cpu_p_ms = 0.0;   // the lane's calibration: an expert on the CPU, one over PCIe
     double cpu_ps_ms = 0.0;                  // ... one in a stream of copies (the prompt's staging)
     unsigned long long cpu_plan = 0;
+    unsigned long long cpu_plan_rows = 0;    // (Maya-P100 TP step 14f) MAYA_GLM_TP_LANE_SCALE: the batched steps' split
     unsigned long long cpu_plan_start = 0;   // ... the plan the engine started with (set_pcie_share(-1) restores it)
     gf::CpuAnswer* cpu_ans_h = nullptr;                      // host-mapped
     unsigned int* cpu_seq_d = nullptr;

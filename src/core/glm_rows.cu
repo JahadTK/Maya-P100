@@ -677,6 +677,13 @@ bool Glm5Model::rows_moe(int il, RowSeq* rw, int n, std::string& err) {
         return false;
     };
     (void) rw;
+    // (Maya-P100 TP step 14f) MAYA_GLM_TP_LANE_SCALE: a step of two rows or more routes with the batched steps' split
+    struct PlanSwap {
+        FastState* F;
+        unsigned long long was;
+        ~PlanSwap() { F->cpu_plan = was; }
+    } plan_swap{F, F->cpu_plan};
+    if (n >= 2 && F->cpu_plan_rows != 0ull && F->cpu_plan != 0ull) F->cpu_plan = F->cpu_plan_rows;
     const float* no_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
     bool pf_pending = false;   // (no prefetch in a batched step)
     // the router and the shared expert's gate / up for every row, then each row's routed experts (and the

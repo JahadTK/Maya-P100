@@ -4610,11 +4610,17 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
             const char* v = getenv("MAYA_GLM_TP_LANE_SCALE");
             return v != nullptr ? std::max(0.1, std::atof(v)) : 1.0;
         }();
+        // (14f) the scaled split is the batched steps' only (2 rows or more, glm_rows.cu): one conversation keeps the
+        // lone timing's split (on two cards the scaled one cost a lone conversation about 10%)
         const double c_plan = tp_on() ? c_ms * lane_scale : c_ms;
-        plan = lane_plan(c_plan, p_ms, &tab);
-        if (c_plan != c_ms)
-            std::fprintf(stderr, "glm fast: CUDA%d CPU lane planned with %.3f ms an expert (%.3f x %.2f, "
-                                 "MAYA_GLM_TP_LANE_SCALE)\n", dev_, c_plan, c_ms, lane_scale);
+        plan = lane_plan(c_ms, p_ms, &tab);
+        if (c_plan != c_ms) {
+            std::string tab_r;
+            F->cpu_plan_rows = lane_plan(c_plan, p_ms, &tab_r);
+            std::fprintf(stderr, "glm fast: CUDA%d CPU lane: the batched steps' split planned with %.3f ms an expert "
+                                 "(%.3f x %.2f, MAYA_GLM_TP_LANE_SCALE): of 0..8 RAM-tier experts the CPU takes%s\n",
+                         dev_, c_plan, c_ms, lane_scale, tab_r.c_str());
+        }
         F->cpu_retime = true;   // a split the timing chose: decode may time it again (lane_retime)
         F->rt_c_ms = c_ms;
     } else {
