@@ -4593,7 +4593,17 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     const char* sv = getenv("MAYA_GLM_PCIE_SHARE");
     const double share = sv != nullptr ? std::max(0.0, std::min(1.0, std::atof(sv))) : -1.0;
     if (pv == nullptr && share < 0.0) {
-        plan = lane_plan(c_ms, p_ms, &tab);
+        // (Maya-P100 TP step 14b) MAYA_GLM_TP_LANE_SCALE=<x>: under TP every member's lane runs at once and shares the
+        // CPU and RAM, so an expert takes about x times its lone timing there - the split planned with that cost
+        static const double lane_scale = [] {
+            const char* v = getenv("MAYA_GLM_TP_LANE_SCALE");
+            return v != nullptr ? std::max(0.1, std::atof(v)) : 1.0;
+        }();
+        const double c_plan = tp_on() ? c_ms * lane_scale : c_ms;
+        plan = lane_plan(c_plan, p_ms, &tab);
+        if (c_plan != c_ms)
+            std::fprintf(stderr, "glm fast: CUDA%d CPU lane planned with %.3f ms an expert (%.3f x %.2f, "
+                                 "MAYA_GLM_TP_LANE_SCALE)\n", dev_, c_plan, c_ms, lane_scale);
         F->cpu_retime = true;   // a split the timing chose: decode may time it again (lane_retime)
         F->rt_c_ms = c_ms;
     } else {
@@ -5368,6 +5378,7 @@ void Glm5Model::fast_destroy() {
                      dev_, (double) F->pred_overlap.load() / (double) F->pred_n.load(),
                      100.0 * (double) F->pred_miss_hit.load() / (double) std::max<uint64_t>(1, F->pred_miss.load()),
                      (unsigned long long) F->pred_miss.load());
+    F->print_rows(dev_);   // (Maya-P100 TP step 14a) MAYA_GLM_TP_ROWS_PROF
     if (F->prof_on && F->ptokens > 0) {
         std::vector<std::pair<double, std::string>> v;
         double tot = 0;

@@ -344,13 +344,17 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
         h.w_scale = Ly.hc_attn_scale;
         h.w_base = Ly.hc_attn_base;
         h.norm_w = Ly.attn_norm;
-        if (il != l0_ && tp_on()) tp_all_reduce_rows(S->ffn, n, s);   // (Maya-P100 TP step 13a) the members' FFN parts
+        if (il != l0_ && tp_on()) {
+            tp_all_reduce_rows(S->ffn, n, s);   // (Maya-P100 TP step 13a) the members' FFN parts
+            if (F->prof_on) F->mark("r_sync_ffn");
+        }
         if (il != l0_) ablate_runs(S->ffn, abl_seqs, n, s);
         for (int i = 0; i < n; ++i) {
             hc_row(i, il == l0_ ? nullptr : rows(S->ffn, E, i));
             if (il != l0_) std::swap(rw[i].Rc, rw[i].Ro);
         }
         if (batch) gf::hc_rows(hb, n, s);
+        if (F->prof_on) F->mark("r_hc_attn");
 
         if (Ly.recr) {
             gf::MvJob j[6];
@@ -425,8 +429,10 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
                 gf::kda_layers(kp + i0, kr + i0, std::min(gf::kKdaLayers, n - i0), g.norm_eps, s);
             gf::MvJob o = {Ly.out.q, S->gated_q, nullptr, S->mixer, nullptr, 1.0f, Ly.out.type, DI, E};
             if (!mv(&o, 1, "kda output")) return false;
+            if (F->prof_on) F->mark("r_kda");
         } else {
             if (!rows_dsa(il, rw, n, err)) return false;
+            if (F->prof_on) F->mark("r_dsa");
         }
 
         // ---- the FFN-side read (fused with the mixer's write), per row
@@ -434,13 +440,17 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
         h.w_scale = Ly.hc_ffn_scale;
         h.w_base = Ly.hc_ffn_base;
         h.norm_w = Ly.ffn_norm;
-        if (tp_on()) tp_all_reduce_rows(S->mixer, n, s);   // (Maya-P100 TP step 13a) the members' mixer parts
+        if (tp_on()) {
+            tp_all_reduce_rows(S->mixer, n, s);   // (Maya-P100 TP step 13a) the members' mixer parts
+            if (F->prof_on) F->mark("r_sync_mixer");
+        }
         ablate_runs(S->mixer, abl_seqs, n, s);
         for (int i = 0; i < n; ++i) {
             hc_row(i, rows(S->mixer, E, i));
             std::swap(rw[i].Rc, rw[i].Ro);
         }
         if (batch) gf::hc_rows(hb, n, s);
+        if (F->prof_on) F->mark("r_hc_ffn");
 
         if (!Ly.moe) {
             gf::MvJob j[2];
@@ -454,12 +464,16 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
             gf::MvJob dn = {Ly.ffn_down.q, S->dhq, nullptr, S->ffn, nullptr, 1.0f, Ly.ffn_down.type, FD,
                             E};
             if (!mv(&dn, 1, "dense ffn down")) return false;
+            if (F->prof_on) F->mark("r_dense");
         } else {
             if (!rows_moe(il, rw, n, err)) return false;
         }
     }
     // the last layer's write half, per row; the residual back at the arena's start (the token path's convention)
-    if (tp_on()) tp_all_reduce_rows(S->ffn, n, s);   // (Maya-P100 TP step 13a) the last layer's FFN parts
+    if (tp_on()) {
+        tp_all_reduce_rows(S->ffn, n, s);   // (Maya-P100 TP step 13a) the last layer's FFN parts
+        if (F->prof_on) F->mark("r_sync_ffn");
+    }
     ablate_runs(S->ffn, abl_seqs, n, s);
     for (int i = 0; i < n; ++i) {
         gf::hc_post(rows(S->ffn, E, i), rw[i].Rc, rows(S->post, 8, i), rows(S->comb, 16, i), E, rw[i].Ro, s);
@@ -672,6 +686,7 @@ bool Glm5Model::rows_moe(int il, RowSeq* rw, int n, std::string& err) {
     j[1] = {Ly.sh_gate.q, S->xq, S->x, S->sh_g, nullptr, 1.0f, Ly.sh_gate.type, E, FFs};
     j[2] = {Ly.sh_up.q, S->xq, S->x, S->sh_u, nullptr, 1.0f, Ly.sh_up.type, E, FFs};
     if (!mv(j, 3, "router / shared expert")) return false;
+    if (F->prof_on) F->mark("r_router_shexp");
     // its own error string: `err` is the scheduler's, and a cancelled or failed prompt leaves its text there
     // until the next prompt - read here, it failed every running request (with the setting off too)
     std::string gerr;
@@ -740,12 +755,34 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         return m;
     };
     const float* no_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
+    // (Maya-P100 TP step 14c) MAYA_GLM_TP_GROUP_FIRST=1: every row's route first, then the rows' waits and fetches -
+    // the CPU lane's merged request goes out after the last route instead of after n - 1 fetches, so the lane works
+    // beside the fetches and the device's experts.  A route takes its spares and writes the table at once, so a later
+    // row sees an earlier row's promoted expert as resident (its data lands with the earlier row's fetch, before any
+    // expert runs) - the same plans as row by row.  Only while no disk read has happened on this part: a disk miss's
+    // host answer is one buffer, which the next row's route could reuse before this row's fetch read it.
+    static const bool route_first_env = [] {
+        const char* v = getenv("MAYA_GLM_TP_GROUP_FIRST");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const bool route_first = route_first_env && F->disk_reads.load(std::memory_order_relaxed) == 0;
+    if (route_first) {
+        for (int i = 0; i < n; ++i) {
+            const gf::MoeDev m = row_dev(i);
+            const MoeIo io = {row_at(S->x, E, i), rowq_at(S->xq, E, i), row_at(S->rlog, g.n_expert, i),
+                              row_at(S->sh_g, FFs, i), row_at(S->sh_u, FFs, i), row_at(S->ffn, E, i)};
+            fast_moe_route(il, io, m, (uint8_t*) W.sh_hq + (size_t) i * W.sh_hq_s, false, 0, no_bias, lane, i, n, 1);
+            ++F->expected;
+        }
+    }
     for (int i = 0; i < n; ++i) {
         const gf::MoeDev m = row_dev(i);
-        const MoeIo io = {row_at(S->x, E, i), rowq_at(S->xq, E, i), row_at(S->rlog, g.n_expert, i),
-                          row_at(S->sh_g, FFs, i), row_at(S->sh_u, FFs, i), row_at(S->ffn, E, i)};
-        fast_moe_route(il, io, m, (uint8_t*) W.sh_hq + (size_t) i * W.sh_hq_s, false, 0, no_bias, lane, i, n, 1);
-        ++F->expected;
+        if (!route_first) {
+            const MoeIo io = {row_at(S->x, E, i), rowq_at(S->xq, E, i), row_at(S->rlog, g.n_expert, i),
+                              row_at(S->sh_g, FFs, i), row_at(S->sh_u, FFs, i), row_at(S->ffn, E, i)};
+            fast_moe_route(il, io, m, (uint8_t*) W.sh_hq + (size_t) i * W.sh_hq_s, false, 0, no_bias, lane, i, n, 1);
+            ++F->expected;
+        }
         if (empty) continue;
         if (skip_empty) {
             gf::moe_wait_fetch(m, E, K, Ly.blob, s);
@@ -754,6 +791,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
             gf::moe_fetch(m, K, Ly.blob, s);
         }
     }
+    if (F->prof_on) F->mark("rg_route_fetch");
     const float* sh_out = nullptr;
     if (Ly.sh_down.q != nullptr) {
         gf::MvJob sd = {Ly.sh_down.q, W.sh_hq, nullptr, W.sh_out, nullptr, 1.0f, Ly.sh_down.type, FFs, E};
@@ -820,6 +858,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
             return false;
         }
     }
+    if (F->prof_on) F->mark("rg_experts");
     // the CPU lane's answers last: the device's experts ran while the host computed the group's merged request
     if (lane && !empty && md.cpu_seq != nullptr) {
         if (n > gf::kMaxMvNt) {   // (rows_group keeps n at 8 or fewer; never leave the rows' CPU answers out quietly)
@@ -834,6 +873,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
             cw.out[i] = row_at(S->ffn, E, i);
         }
         gf::moe_cpu_wait_rows(cw, n, E, s);
+        if (F->prof_on) F->mark("rg_cpu_wait");
     }
     return true;
 }
