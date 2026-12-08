@@ -795,7 +795,13 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
     const float* sh_out = nullptr;
     if (Ly.sh_down.q != nullptr) {
         gf::MvJob sd = {Ly.sh_down.q, W.sh_hq, nullptr, W.sh_out, nullptr, 1.0f, Ly.sh_down.type, FFs, E};
-        if (!gf::mv_nt(&sd, 1, n, s)) {
+        // (Maya-P100 TP step 14d) the routes wrote each row's h at W.sh_hq_s (the whole shared width); under TP a
+        // member's FFs is its slice, so the rows' default stride (FFs) read rows 1.. from the wrong place
+        // (mv_nt takes the rows at n_in strides only: the columns form of mv, as the verify window's own down)
+        sd.ncol = n;
+        sd.xq_cstride = (int64_t) W.sh_hq_s;
+        sd.y_cstride = E;
+        if (!gf::mv(&sd, 1, s)) {
             err = "glm rows: the grouped shared expert's down";
             return false;
         }
