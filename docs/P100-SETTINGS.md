@@ -1,6 +1,6 @@
-# Maya-p100 on Tesla P100s: settings for 2, 3 and 4 cards
+# Maya-P100 on Tesla P100s: settings for 2, 3 and 4 cards
 
-GLM-5.3-Flash (Maya-S24 pack) with tensor parallel (TP) on Tesla P100 16 GB cards. The branch is `p100-tp-mc`. It is
+GLM-5.3-Flash (Maya-S24 pack) with tensor parallel (TP) on Tesla P100 16 GB cards. It is
 Project Maya v1.1.90 + KaneQuah's Pascal kernels (mw00/project-maya#952) + the TP work.
 
 The 2- and 3-card settings are measured (Gup-Server: i9-7900X with 10 cores / 20 threads, 92 GB DDR4, PCIe 3.0
@@ -8,7 +8,7 @@ x16/x16/x8). The 4-card settings are derived, not measured: see "4 cards" below.
 
 ## Build
 
-1. Get the `p100-tp-mc` branch.
+1. Clone this repository (branch `main`).
 2. Run `./maya.sh` once. Its first run sets up Python, fetches llama.cpp and builds, as upstream Maya does
    (docs/PROJECT_MAYA_README.md).
 3. You need a CUDA 12.x toolkit, which still targets sm_60. CUDA 13 dropped Pascal.
