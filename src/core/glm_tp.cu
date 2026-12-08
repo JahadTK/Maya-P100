@@ -544,6 +544,20 @@ bool Glm5Model::load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const
     if (!glm_pack_geometry_full(pack_dir, g_, err)) return false;
     std::vector<TpSlice> plan;
     if (!tp_plan(pack_dir, n, plan, err)) return false;
+    // (Maya-P100 TP step 14g) MAYA_GLM_TP_PLAN_ONLY=1: print the members' cut (heads, FFN units, expert bytes) and stop
+    // before any member loads - a dry check of a TP=N plan, also for more GPUs than this machine has (MAYA_GLM_DEVS
+    // may name a device twice for it)
+    if (const char* po = getenv("MAYA_GLM_TP_PLAN_ONLY"); po != nullptr && std::atoi(po) != 0) {
+        for (int m = 0; m < n; ++m) {
+            const TpSlice& s = plan[(size_t) m];
+            int64_t ffn = 0;
+            for (size_t il = 0; il < s.f0.size(); ++il) ffn += s.f1[il] - s.f0[il];
+            std::fprintf(stderr, "glm tp plan: member %d of %d - heads [%d,%d), FFN width %lld over %zu layers%s\n", m,
+                         n, s.h0, s.h1, (long long) ffn, s.f0.size(), s.head ? ", the output head" : "");
+        }
+        err = "glm tp: MAYA_GLM_TP_PLAN_ONLY - the plan above, nothing loaded";
+        return false;
+    }
     auto* G = new GlmTpGroup();
     if (!G->init(n, (size_t) g_.n_embd, err)) {
         G->destroy();
@@ -612,6 +626,13 @@ bool Glm5Model::multi_rows_tp(const int* seqs, const int32_t* tokens, const maya
     std::vector<Glm5Model*> M{this};
     for (auto& m : tp_peers_) M.push_back(m.get());
     const int nm = (int) M.size();
+    // (Maya-P100 TP step 14a) MAYA_GLM_TP_ROWS_PROF=<skip>: the batched steps' GPU marks per member, by row count,
+    // after the first <skip> steps (printed at the engine's end, "glm rows prof")
+    static const int rprof = [] {
+        const char* v = getenv("MAYA_GLM_TP_ROWS_PROF");
+        return v != nullptr ? 1 + std::max(0, std::atoi(v)) : 0;
+    }();
+    const double t_step0 = rprof > 0 ? now_s() : 0.0;
     struct ProfOff {
         std::vector<std::pair<FastState*, bool>> was;
         ~ProfOff() {
@@ -623,7 +644,11 @@ bool Glm5Model::multi_rows_tp(const int* seqs, const int32_t* tokens, const maya
         if (m->seq_[0].hop_h == nullptr && !m->seq_pipe_ready(err)) return false;   // (each sequence's pinned row)
         if (!m->fast_boundary(err)) return false;
         prof_off.was.push_back({m->fast_, m->fast_->prof_on});
-        m->fast_->prof_on = false;
+        m->fast_->prof_on = rprof > 0;
+        if (rprof > 0) {
+            m->fast_->pn = 0;
+            m->fast_->pskip = (uint64_t) (rprof - 1);
+        }
     }
     std::vector<std::vector<RowSeq>> rw((size_t) nm, std::vector<RowSeq>((size_t) gf::kMaxMvNt));
     for (int i = 0; i < nm; ++i)
@@ -642,9 +667,11 @@ bool Glm5Model::multi_rows_tp(const int* seqs, const int32_t* tokens, const maya
         Glm5Model* m = M[(size_t) i];
         cudaSetDevice(m->dev_);
         RowSeq* r = rw[(size_t) i].data();
+        if (m->fast_->prof_on) m->fast_->mark("r_start");
         bool ok = m->rows_embed(r, tokens, n, errs[(size_t) i]) && m->rows_layers(r, n, errs[(size_t) i]);
         if (ok && m->tp_.head) {
             ok = m->rows_head(r, sps, n, errs[(size_t) i]);
+            if (ok && m->fast_->prof_on) m->fast_->mark("r_head");
             if (ok) {
                 cudaMemcpyAsync(m->rows_->tok_h, m->rows_->tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost,
                                 m->fast_->cs);
@@ -685,6 +712,17 @@ bool Glm5Model::multi_rows_tp(const int* seqs, const int32_t* tokens, const maya
         return false;
     }
     for (int r = 0; r < n; ++r) tokens_out[r] = rows_->tok_h[r];
+    if (rprof > 0) {   // (Maya-P100 TP step 14a)
+        const double wall = now_s() - t_step0;
+        for (Glm5Model* m : M) {
+            const int nr = std::min(n, 16);
+            if (m->fast_->pseen >= m->fast_->pskip) m->fast_->pwall_r[nr] += wall;
+            m->fast_->collect_rows(nr);
+        }
+        static uint64_t n_steps = 0;   // a dump every 512 steps (an engine stopped by a signal prints nothing at its end)
+        if ((++n_steps & 511u) == 0)
+            for (Glm5Model* m : M) m->fast_->print_rows(m->dev_);
+    }
     for (Glm5Model* m : M)
         for (int r = 0; r < n; ++r) {
             if (seqs[r] == m->cur_seq_) {

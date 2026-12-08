@@ -1002,6 +1002,7 @@ struct Glm5Model::FastState {
     double cpu_c_ms = 0.0, cpu_p_ms = 0.0;   // the lane's calibration: an expert on the CPU, one over PCIe
     double cpu_ps_ms = 0.0;                  // ... one in a stream of copies (the prompt's staging)
     unsigned long long cpu_plan = 0;
+    unsigned long long cpu_plan_rows = 0;    // (Maya-P100 TP step 14f) MAYA_GLM_TP_LANE_SCALE: the batched steps' split
     unsigned long long cpu_plan_start = 0;   // ... the plan the engine started with (set_pcie_share(-1) restores it)
     gf::CpuAnswer* cpu_ans_h = nullptr;                      // host-mapped
     unsigned int* cpu_seq_d = nullptr;
@@ -1081,6 +1082,40 @@ struct Glm5Model::FastState {
         }
         if (pn > 0) ++ptokens;
         pn = 0;
+    }
+    // (Maya-P100 TP step 14a) MAYA_GLM_TP_ROWS_PROF: the batched steps' marks by row count, apart from the token path's
+    std::map<std::string, double> pacc_r[17];
+    uint64_t ptok_r[17] = {};
+    double pwall_r[17] = {};
+    void collect_rows(int n) {
+        if (n < 0 || n > 16) n = 16;
+        if (pseen++ < pskip) {
+            pn = 0;
+            return;
+        }
+        for (size_t i = 1; i < pn; ++i) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, pev[i - 1], pev[i]) == cudaSuccess) pacc_r[n][pname[i]] += ms;
+        }
+        if (pn > 0) ++ptok_r[n];
+        pn = 0;
+    }
+    void print_rows(int dev) const {
+        for (int nr = 0; nr <= 16; ++nr) {
+            if (ptok_r[nr] == 0) continue;
+            std::vector<std::pair<double, std::string>> v;
+            double tot = 0;
+            for (auto& kv : pacc_r[nr]) {
+                v.push_back({kv.second, kv.first});
+                tot += kv.second;
+            }
+            std::sort(v.rbegin(), v.rend());
+            const double st = (double) ptok_r[nr];
+            std::fprintf(stderr, "glm rows prof CUDA%d n=%d (%llu steps, %.2f ms/step of GPU stream time, %.2f ms/step "
+                                 "host wall):\n", dev, nr, (unsigned long long) ptok_r[nr], tot / st, 1000.0 * pwall_r[nr] / st);
+            for (auto& e : v)
+                std::fprintf(stderr, "  %-18s %7.3f ms/step  %5.1f%%\n", e.second.c_str(), e.first / st, 100.0 * e.first / tot);
+        }
     }
     size_t tab_key(int key) const { return (size_t) key; }
     size_t rtab_key(int key) const { return (size_t) n_keys + (size_t) key; }
